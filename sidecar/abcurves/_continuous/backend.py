@@ -99,7 +99,7 @@ class NativeBackend:
     float32 exponential SiLU. This backend does not construct ONNX sessions.
     """
     def __init__(self, assets, *, motor_variant="pade9_vector"):
-        from .neural_native import NativeMotor, NativeHeads
+        from .numpy_native import NativeMotor, NativeHeads
         self._motor = NativeMotor(assets, motor_variant)
         self._heads = NativeHeads(assets, activation="exact")
 

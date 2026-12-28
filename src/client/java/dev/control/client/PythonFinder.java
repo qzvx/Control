@@ -145,4 +145,12 @@ public final class PythonFinder {
 		command.add("import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 2)");
 		return run(command, 15).ok();
 	}
+
+	/** True when the candidate can run the sidecar: Python 3.11+ and NumPy. */
+	public static boolean isReady(List<String> base) {
+		List<String> command = new ArrayList<>(base);
+		command.add("-c");
+		command.add("import sys, numpy; raise SystemExit(0 if sys.version_info >= (3, 11) else 2)");
+		return run(command, 15).ok();
+	}
 }

@@ -6,13 +6,24 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
 
-/** Creates the sidecar virtual environment and installs its Python dependencies. */
+/**
+ * Prepares a Python interpreter for the sidecar. An interpreter that already
+ * has NumPy is used as is; only when none is available does setup create a
+ * virtual environment and install NumPy into it. The sidecar itself needs no
+ * compiler or scientific stack beyond NumPy.
+ */
 public final class SidecarSetup {
 	private SidecarSetup() {
 	}
 
 	public static void run(Path configDir, Path sidecarDir, Consumer<String> progress) {
 		try {
+			for (List<String> base : PythonFinder.candidates(configDir)) {
+				if (PythonFinder.isReady(base)) {
+					progress.accept("ABCurves sidecar environment is ready.");
+					return;
+				}
+			}
 			Path venvPython = PythonFinder.venvPython(configDir);
 			if (!Files.isExecutable(venvPython)) {
 				progress.accept("Creating the sidecar virtual environment...");
@@ -39,17 +50,17 @@ public final class SidecarSetup {
 					return;
 				}
 			}
-			progress.accept("Installing numpy, scipy and numba into the sidecar environment...");
+			progress.accept("Installing NumPy into the sidecar environment...");
 			Path requirements = sidecarDir.resolve("requirements.txt");
 			List<String> pip = List.of(
 					venvPython.toString(), "-m", "pip", "install",
-					"--disable-pip-version-check", "-r", requirements.toString());
+					"--disable-pip-version-check", "--only-binary=:all:", "-r", requirements.toString());
 			PythonFinder.CommandResult install = PythonFinder.run(pip, 900L);
 			if (!install.ok()) {
 				progress.accept("Dependency install failed: " + tail(install.output()));
 				return;
 			}
-			List<String> check = List.of(venvPython.toString(), "-c", "import numpy, scipy, numba");
+			List<String> check = List.of(venvPython.toString(), "-c", "import numpy");
 			PythonFinder.CommandResult verify = PythonFinder.run(check, 120L);
 			if (!verify.ok()) {
 				progress.accept("Dependencies were installed but failed to import: " + tail(verify.output()));

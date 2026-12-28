@@ -47,6 +47,7 @@ class AimStream:
             seed=int(seed),
             renderer_seed=int(seed) % 2147483647 or 101,
             initial_xy=(0.0, 0.0),
+            kernel_backend="numpy",
         )
         self.time_us = 0
         self.stream.update_target((0.0, 0.0), timestamp_us=0)

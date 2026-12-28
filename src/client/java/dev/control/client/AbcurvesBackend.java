@@ -88,6 +88,11 @@ public final class AbcurvesBackend implements AutoCloseable {
 				if (this.closed || gen != this.generation) {
 					return;
 				}
+				if (!PythonFinder.isReady(base)) {
+					lastFailure = String.join(" ", base) + ": Python 3.11+ with NumPy is required";
+					LOG.debug("Sidecar candidate skipped: {}", lastFailure);
+					continue;
+				}
 				List<String> command = new ArrayList<>(base);
 				command.add(sidecarDir.resolve("server.py").toString());
 				SidecarProcess candidate = null;

@@ -84,15 +84,26 @@ public final class AimController {
 				if (!this.abcurves.ensureAnchored(sensitivity(), player.getYRot(), player.getXRot(), 0L)) {
 					fallback("sidecar could not re-anchor");
 				}
-			} else if (!this.sidecarMode && this.mc.player != null && this.internal != null) {
-				// Same guard for the internal model: if the real camera no
-				// longer matches the model state, restart from the real one.
+			} else if (!this.sidecarMode && this.mc.player != null) {
 				LocalPlayer player = this.mc.player;
-				float driftYaw = Math.abs(LookMath.delta(this.internal.yaw(), player.getYRot()));
-				float driftPitch = Math.abs(this.internal.pitch() - player.getXRot());
-				if (driftYaw > 0.25f || driftPitch > 0.25f
-						|| Math.abs(this.internalSensitivity - sensitivity()) > 1.0e-9) {
+				double sens = sensitivity();
+				if (this.abcurves.isReady()
+						&& this.abcurves.ensureAnchored(sens, player.getYRot(), player.getXRot(), timing.random().nextLong())) {
+					// The sidecar finished warming up while a task was already
+					// aiming: switch over at the current camera angle.
+					this.sidecarMode = true;
+					this.fallbackReason = null;
+				} else if (this.internal == null) {
 					resetInternal(player.getYRot(), player.getXRot());
+				} else {
+					// Same guard for the internal model: if the real camera no
+					// longer matches the model state, restart from the real one.
+					float driftYaw = Math.abs(LookMath.delta(this.internal.yaw(), player.getYRot()));
+					float driftPitch = Math.abs(this.internal.pitch() - player.getXRot());
+					if (driftYaw > 0.25f || driftPitch > 0.25f
+							|| Math.abs(this.internalSensitivity - sens) > 1.0e-9) {
+						resetInternal(player.getYRot(), player.getXRot());
+					}
 				}
 			}
 		}

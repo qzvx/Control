@@ -10,18 +10,25 @@ import net.minecraft.client.Minecraft;
  * key state changes never land on a fixed tick pattern. The keys themselves
  * are the vanilla movement mappings, so the server receives ordinary input
  * packets.
+ *
+ * <p>The model only writes a mapping on an edge: it presses a key when its
+ * own state rises and the key is currently up, and releases a key only when
+ * it was the one that pressed it. Keys the bot is not using are left alone,
+ * so the player keeps full control of movement while a task runs.
  */
 public final class KeyboardModel {
 	private static final class KeyState {
 		boolean down;
+		boolean owned;
 		int holdRemaining;
 		int releaseGap;
 
 		void reset(KeyMapping mapping) {
-			if (down) {
+			if (owned) {
 				mapping.setDown(false);
 			}
 			down = false;
+			owned = false;
 			holdRemaining = 0;
 			releaseGap = 0;
 		}
@@ -38,6 +45,7 @@ public final class KeyboardModel {
 	private boolean wantSprint;
 	private boolean wantAttack;
 	private boolean attackHeld;
+	private boolean attackOwned;
 
 	public void beginTick() {
 		wantForward = false;
@@ -77,16 +85,35 @@ public final class KeyboardModel {
 		apply(mc.options.keyDown, backward, wantBackward, timing);
 		apply(mc.options.keyJump, jump, wantJump, timing);
 		apply(mc.options.keySprint, sprint, wantSprint, timing);
+		applyAttack(mc.options.keyAttack);
+	}
+
+	private void applyAttack(KeyMapping mapping) {
 		if (wantAttack) {
-			mc.options.keyAttack.setDown(true);
-			attackHeld = true;
+			if (!attackHeld) {
+				attackHeld = true;
+				if (mapping.isDown()) {
+					attackOwned = false;
+				} else {
+					mapping.setDown(true);
+					attackOwned = true;
+				}
+			} else if (attackOwned && !mapping.isDown()) {
+				// Something else cleared the mapping while the bot still holds
+				// it, for example a focus change. Put the held key back.
+				mapping.setDown(true);
+			}
 		} else if (attackHeld) {
-			mc.options.keyAttack.setDown(false);
 			attackHeld = false;
+			if (attackOwned) {
+				mapping.setDown(false);
+			}
+			attackOwned = false;
 		}
 	}
 
 	private static void apply(KeyMapping mapping, KeyState state, boolean want, HumanTiming timing) {
+		boolean wasDown = state.down;
 		if (state.down) {
 			if (want) {
 				if (state.holdRemaining > 0) {
@@ -105,7 +132,26 @@ public final class KeyboardModel {
 			state.holdRemaining = Math.max(0, timing.minimumKeyHoldTicks() - 1);
 			state.releaseGap = 0;
 		}
-		mapping.setDown(state.down);
+		if (state.down && !wasDown) {
+			if (mapping.isDown()) {
+				// The player is already holding this key: never claim it, so
+				// releasing the bot state cannot take the key away from them.
+				state.owned = false;
+			} else {
+				mapping.setDown(true);
+				state.owned = true;
+			}
+		} else if (!state.down && wasDown) {
+			if (state.owned) {
+				mapping.setDown(false);
+			}
+			state.owned = false;
+		}
+		if (state.down && state.owned && !mapping.isDown()) {
+			// Something else cleared the mapping while the bot still holds it,
+			// for example a focus change. Put the held key back.
+			mapping.setDown(true);
+		}
 	}
 
 	public boolean isForwardDown() {
@@ -118,7 +164,11 @@ public final class KeyboardModel {
 
 	/** True while any movement key is still held or waiting for its release gap. */
 	public boolean isBusy() {
-		return forward.down || backward.down || jump.down || sprint.down;
+		return isBusy(forward) || isBusy(backward) || isBusy(jump) || isBusy(sprint);
+	}
+
+	private static boolean isBusy(KeyState state) {
+		return state.down || state.releaseGap > 0;
 	}
 
 	public void releaseAll(Minecraft mc) {
@@ -126,10 +176,11 @@ public final class KeyboardModel {
 		backward.reset(mc.options.keyDown);
 		jump.reset(mc.options.keyJump);
 		sprint.reset(mc.options.keySprint);
-		if (attackHeld) {
+		if (attackOwned) {
 			mc.options.keyAttack.setDown(false);
-			attackHeld = false;
 		}
+		attackHeld = false;
+		attackOwned = false;
 		wantForward = false;
 		wantBackward = false;
 		wantJump = false;

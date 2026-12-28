@@ -20,6 +20,7 @@ class PathSearchTest {
 		private boolean scaffold;
 		private int minY = -4;
 		private int maxY = 20;
+		private int loadedMaxX = Integer.MAX_VALUE;
 
 		GridWorld set(int x, int y, int z, char value) {
 			if (value == AIR) {
@@ -44,6 +45,16 @@ class PathSearchTest {
 		GridWorld scaffold(boolean value) {
 			this.scaffold = value;
 			return this;
+		}
+
+		GridWorld loadedMaxX(int x) {
+			this.loadedMaxX = x;
+			return this;
+		}
+
+		@Override
+		public boolean isLoaded(int x, int z) {
+			return x <= this.loadedMaxX;
 		}
 
 		private char cell(int x, int y, int z) {
@@ -229,6 +240,15 @@ class PathSearchTest {
 		assertTrue(result.found(), result.reason());
 		assertEquals(6, result.moves().stream().filter(m -> m.type() == MoveType.MINE_DOWN).count());
 		assertTrue(result.moves().stream().allMatch(m -> m.type() == MoveType.MINE_DOWN && m.needsBreaks()));
+	}
+
+	@Test
+	void doesNotPlanIntoUnloadedColumns() {
+		GridWorld world = flatWorld().loadedMaxX(3);
+		PathResult blocked = solve(world, 0, 0, 0, Goal.exact(6, 0, 0), PathSearch.Options.defaults());
+		assertFalse(blocked.found());
+		PathResult staged = solve(world, 0, 0, 0, Goal.exact(3, 0, 0), PathSearch.Options.defaults());
+		assertTrue(staged.found(), staged.reason());
 	}
 
 	@Test

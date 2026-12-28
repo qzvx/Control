@@ -50,7 +50,11 @@ public final class PathFollower {
 	private MiningAction mining;
 	private PillarHelper pillar;
 
-	private int lookMoveIndex = -1;
+	private int lookStart = -1;
+	private int lookEnd = -1;
+	private double lookDirX;
+	private double lookDirZ;
+	private double lookAhead;
 	private float lookYawOffset;
 	private float lookPitch;
 	private float moveYaw;
@@ -83,8 +87,13 @@ public final class PathFollower {
 		this.stuckReference = null;
 		this.breakMoveIndex = -1;
 		this.pendingBreaks.clear();
-		this.lookMoveIndex = -1;
+		resetLook();
 		this.pillar = null;
+	}
+
+	private void resetLook() {
+		this.lookStart = -1;
+		this.lookEnd = -1;
 	}
 
 	public Result tick(TaskContext ctx) {
@@ -119,7 +128,7 @@ public final class PathFollower {
 			this.breakMoveIndex = -1;
 			this.pendingBreaks.clear();
 			this.afterBreakPause = 0;
-			this.lookMoveIndex = -1;
+			resetLook();
 			this.mining = null;
 			this.pillar = null;
 			if (this.path.isEmpty()) {
@@ -253,14 +262,18 @@ public final class PathFollower {
 		if (this.moveTicks > 500) {
 			return requestReplan(ctx, "move timed out");
 		}
-		if (this.lookMoveIndex != this.index) {
-			beginMoveLook(ctx, move);
+		if (this.lookStart < 0 || this.index < this.lookStart || this.index > this.lookEnd) {
+			beginLegLook(ctx, move);
 		}
 
 		double dx = move.toX() + 0.5 - player.getX();
 		double dz = move.toZ() + 0.5 - player.getZ();
 		double horizontal = Math.hypot(dx, dz);
-		float baseYaw = horizontal > 0.22 ? LookMath.yaw(dx, 0.0, dz) : this.moveYaw;
+		double lookTargetX = move.toX() + 0.5 + this.lookDirX * this.lookAhead;
+		double lookTargetZ = move.toZ() + 0.5 + this.lookDirZ * this.lookAhead;
+		double aimDx = lookTargetX - player.getX();
+		double aimDz = lookTargetZ - player.getZ();
+		float baseYaw = Math.hypot(aimDx, aimDz) > 0.05 ? LookMath.yaw(aimDx, 0.0, aimDz) : this.moveYaw;
 		float desiredYaw = baseYaw + this.lookYawOffset;
 		if (move.type() != MoveType.MINE_DOWN) {
 			ctx.aim.request(desiredYaw, this.lookPitch);
@@ -279,7 +292,7 @@ public final class PathFollower {
 					forward = false;
 				}
 				sprint = forward && this.sprintPlanned && this.straightRun >= 3
-						&& this.index < this.path.size() - 1 && !move.needsBreaks()
+						&& this.index < this.lookEnd && !move.needsBreaks()
 						&& yawError < SPRINT_ALIGN_DEGREES && ctx.aim.isQuiet() && ctx.aim.quietTicks() >= 2;
 			}
 			case ASCEND -> {
@@ -325,38 +338,65 @@ public final class PathFollower {
 		return Result.RUNNING;
 	}
 
-	private void beginMoveLook(TaskContext ctx, PathMove move) {
-		this.lookMoveIndex = this.index;
-		this.lookYawOffset = (float) ctx.timing.range(-2.2, 2.2);
+	/**
+	 * Starts aiming for one leg of the path. Consecutive moves that share a
+	 * type, a level and a horizontal direction are one leg, so the sampled
+	 * pitch and any sway offset stay fixed until the path really turns or
+	 * changes movement type. Each move aims a little ahead of its destination
+	 * along the leg direction, which keeps the line steady and still corrects
+	 * drift back toward the block centers.
+	 */
+	private void beginLegLook(TaskContext ctx, PathMove move) {
+		this.lookStart = this.index;
+		int end = this.index;
+		boolean straight = move.type() == MoveType.WALK
+				&& !move.needsBreaks() && move.toY() == move.fromY();
+		if (straight) {
+			int dx = move.toX() - move.fromX();
+			int dz = move.toZ() - move.fromZ();
+			for (int i = this.index + 1; i < this.path.size(); i++) {
+				PathMove previous = this.path.get(i - 1);
+				PathMove next = this.path.get(i);
+				if (next.type() != MoveType.WALK || next.needsBreaks() || next.toY() != next.fromY()) {
+					break;
+				}
+				if (next.fromX() != previous.toX() || next.fromZ() != previous.toZ()) {
+					break;
+				}
+				if (next.toX() - next.fromX() != dx || next.toZ() - next.fromZ() != dz) {
+					break;
+				}
+				end = i;
+			}
+		}
+		this.lookEnd = end;
+		double dirX = move.toX() - move.fromX();
+		double dirZ = move.toZ() - move.fromZ();
+		double length = Math.hypot(dirX, dirZ);
+		if (length > 1.0e-6) {
+			dirX /= length;
+			dirZ /= length;
+		}
+		this.lookDirX = dirX;
+		this.lookDirZ = dirZ;
+		this.lookAhead = switch (move.type()) {
+			case WALK -> 1.6;
+			case MINE -> 1.2;
+			case ASCEND -> 0.6;
+			default -> 0.0;
+		};
+		this.moveYaw = LookMath.yaw(move.toX() - move.fromX(), 0.0, move.toZ() - move.fromZ());
+		// A straight leg keeps its exact direction so the head does not sway
+		// while the body covers several blocks. Short turning or vertical moves
+		// carry a small sampled offset without accumulating lateral drift.
+		this.lookYawOffset = straight ? 0.0f : (float) ctx.timing.range(-0.8, 0.8);
 		this.lookPitch = (float) switch (move.type()) {
 			case DESCEND -> ctx.timing.range(12.0, 26.0);
 			case ASCEND -> ctx.timing.range(2.0, 9.0);
 			default -> ctx.timing.range(5.0, 13.0);
 		};
-		this.moveYaw = LookMath.yaw(move.toX() - move.fromX(), 0.0, move.toZ() - move.fromZ());
-		this.straightRun = countStraightMoves(this.index);
+		this.straightRun = straight ? end - this.index + 1 : 0;
 		this.sprintPlanned = this.straightRun >= 3 && ctx.timing.chance(0.7);
-	}
-
-	private int countStraightMoves(int start) {
-		PathMove first = this.path.get(start);
-		if (first.type() != MoveType.WALK || first.needsBreaks() || first.toY() != first.fromY()) {
-			return 0;
-		}
-		int dx = first.toX() - first.fromX();
-		int dz = first.toZ() - first.fromZ();
-		int count = 0;
-		for (int i = start; i < this.path.size() && count < 6; i++) {
-			PathMove move = this.path.get(i);
-			if (move.type() != MoveType.WALK || move.needsBreaks() || move.toY() != move.fromY()) {
-				break;
-			}
-			if (move.toX() - move.fromX() != dx || move.toZ() - move.fromZ() != dz) {
-				break;
-			}
-			count++;
-		}
-		return count;
 	}
 
 	private Result advance(TaskContext ctx) {
@@ -372,7 +412,6 @@ public final class PathFollower {
 		this.breakMoveIndex = -1;
 		this.pendingBreaks.clear();
 		this.afterBreakPause = 0;
-		this.lookMoveIndex = -1;
 		if (this.index >= this.path.size()) {
 			return Result.ARRIVED;
 		}
@@ -392,7 +431,7 @@ public final class PathFollower {
 		this.pauseTicks = 0;
 		this.path = List.of();
 		this.index = 0;
-		this.lookMoveIndex = -1;
+		resetLook();
 		this.replanReason = why;
 		this.replans++;
 		if (this.replans > MAX_REPLANS) {

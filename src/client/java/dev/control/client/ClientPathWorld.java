@@ -5,6 +5,7 @@ import java.util.Set;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Block;
@@ -40,7 +41,8 @@ public final class ClientPathWorld implements PathWorld {
 
 	@Override
 	public boolean isLoaded(int x, int z) {
-		return this.level.isLoaded(new BlockPos(x, this.level.getMinY(), z));
+		return this.level.getChunkSource().hasChunk(
+				SectionPos.blockToSectionCoord(x), SectionPos.blockToSectionCoord(z));
 	}
 
 	private BlockState state(int x, int y, int z) {
@@ -52,6 +54,9 @@ public final class ClientPathWorld implements PathWorld {
 
 	@Override
 	public boolean isPassable(int x, int y, int z) {
+		if (!isLoaded(x, z)) {
+			return false;
+		}
 		BlockState state = state(x, y, z);
 		if (state.isAir()) {
 			return true;
@@ -70,6 +75,9 @@ public final class ClientPathWorld implements PathWorld {
 
 	@Override
 	public boolean isSupport(int x, int y, int z) {
+		if (!isLoaded(x, z)) {
+			return false;
+		}
 		BlockState state = state(x, y, z);
 		if (state.isAir() || isDangerousState(state) || !state.getFluidState().isEmpty()) {
 			return false;
@@ -79,6 +87,11 @@ public final class ClientPathWorld implements PathWorld {
 
 	@Override
 	public boolean isDangerous(int x, int y, int z) {
+		if (!isLoaded(x, z)) {
+			// Unknown columns are not hazards; the planner simply cannot enter
+			// or stand on them, so an unloaded neighbor never leaks in as air.
+			return false;
+		}
 		BlockState state = state(x, y, z);
 		if (state.isAir()) {
 			return false;
@@ -96,7 +109,7 @@ public final class ClientPathWorld implements PathWorld {
 
 	@Override
 	public boolean isBreakable(int x, int y, int z) {
-		if (y <= this.level.getMinY() || y > this.level.getMaxY()) {
+		if (y <= this.level.getMinY() || y > this.level.getMaxY() || !isLoaded(x, z)) {
 			return false;
 		}
 		BlockState state = state(x, y, z);
@@ -112,6 +125,9 @@ public final class ClientPathWorld implements PathWorld {
 
 	@Override
 	public double breakCost(int x, int y, int z) {
+		if (!isLoaded(x, z)) {
+			return 1000.0;
+		}
 		BlockPos pos = new BlockPos(x, y, z);
 		BlockState state = this.level.getBlockState(pos);
 		float hardness = state.getDestroySpeed(this.level, pos);
