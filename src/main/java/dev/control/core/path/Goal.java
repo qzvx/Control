@@ -66,18 +66,21 @@ public interface Goal {
 		};
 	}
 
+	/**
+	 * Any position within {@code radius} blocks of walking distance from the
+	 * target column, measured as octile ground distance. Used for long stages
+	 * that only need to make progress toward a destination.
+	 */
 	static Goal horizontalWithin(int x, int z, double radius) {
 		return new Goal() {
 			@Override
 			public boolean test(int px, int py, int pz) {
-				double dx = px - x;
-				double dz = pz - z;
-				return dx * dx + dz * dz <= radius * radius + 1.0e-9;
+				return horizontal(px - x, pz - z) <= radius + 1.0e-9;
 			}
 
 			@Override
 			public double heuristic(int px, int py, int pz) {
-				return Math.max(0.0, horizontal(px - x, pz - z) - Math.sqrt(2.0) * radius);
+				return Math.max(0.0, horizontal(px - x, pz - z) - radius);
 			}
 
 			@Override

@@ -12,11 +12,19 @@ import java.util.Set;
  * Incremental A* over block positions. A node is the block the player's feet
  * occupy; the player body spans y and y+1. {@link #step(int)} performs a bounded
  * number of expansions so the search can be spread over client ticks.
+ *
+ * <p>World queries are memoized for the lifetime of one search. A search only
+ * reads terrain, never changes it, so repeated hazard, support, and passability
+ * checks become cheap map lookups instead of live block lookups.
  */
 public final class PathSearch {
 	public record Options(int maxFall, boolean allowMining, boolean allowPillar, int maxNodes) {
+		/**
+		 * Ordinary walking: step-ups, drops, diagonal walks, and water. Mining
+		 * and pillaring stay off unless a caller asks for them explicitly.
+		 */
 		public static Options defaults() {
-			return new Options(3, true, true, 200_000);
+			return new Options(3, false, false, 8_000);
 		}
 
 		public Options withPillar(boolean enabled) {
@@ -24,9 +32,10 @@ public final class PathSearch {
 		}
 	}
 
-	// Cardinal steps cover walking, step-ups, drops, and mining. Diagonal
-	// steps are level walks only: both shared corner columns must be open,
-	// supported, and safe, so a diagonal never clips a wall or cuts across a gap.
+	// Cardinal steps cover walking, step-ups, drops, water, and the optional
+	// mining moves. Diagonal steps are level walks only: both shared corner
+	// columns must be open, supported, and safe, so a diagonal never clips a
+	// wall or cuts across a gap.
 	private static final int[][] DIRS = {
 			{1, 0}, {-1, 0}, {0, 1}, {0, -1}
 	};
@@ -36,6 +45,14 @@ public final class PathSearch {
 	private static final double DIAGONAL_COST = Math.sqrt(2.0);
 	private static final double BREAK_PENALTY = 0.18;
 	private static final double PLACE_COST = 2.2;
+	private static final double WATER_PENALTY = 0.2;
+	private static final double SWIM_OUT_COST = 0.6;
+
+	private static final int PASSABLE = 1;
+	private static final int SUPPORT = 2;
+	private static final int WATER = 4;
+	private static final int DANGEROUS = 8;
+	private static final int BREAKABLE = 16;
 
 	private record Pos(int x, int y, int z) {
 	}
@@ -67,6 +84,10 @@ public final class PathSearch {
 	private final HashMap<Pos, Link> parents = new HashMap<>();
 	private final Set<Pos> closed = new HashSet<>();
 	private final List<Edge> edges = new ArrayList<>(24);
+	private final HashMap<Long, Integer> flagCache = new HashMap<>();
+	private final HashMap<Long, Boolean> safeCache = new HashMap<>();
+	private final HashMap<Long, Boolean> standCache = new HashMap<>();
+	private final HashMap<Long, Double> costCache = new HashMap<>();
 
 	private long order;
 	private int expanded;
@@ -79,9 +100,21 @@ public final class PathSearch {
 		this.world = world;
 		this.goal = goal;
 		this.options = options;
-		this.start = new Pos(startX, startY, startZ);
+		// A swimmer's feet may sit below the surface while the body floats.
+		// Navigation nodes for water columns always live at the surface cell,
+		// so lift a water start to the top water cell before planning.
+		int startNodeY = startY;
+		if (world.isWater(startX, startNodeY, startZ)) {
+			int limit = world.maxY() - 1;
+			while (startNodeY < limit
+					&& world.isWater(startX, startNodeY + 1, startZ)
+					&& world.isPassable(startX, startNodeY + 2, startZ)) {
+				startNodeY++;
+			}
+		}
+		this.start = new Pos(startX, startNodeY, startZ);
 		this.gScore.put(start, 0.0);
-		double h = goal.heuristic(startX, startY, startZ);
+		double h = goal.heuristic(startX, startNodeY, startZ);
 		this.open.add(new Open(h, h, 0.0, order++, start));
 	}
 
@@ -158,6 +191,7 @@ public final class PathSearch {
 		int x = p.x;
 		int y = p.y;
 		int z = p.z;
+		boolean swimming = water(x, y, z) && !water(x, y + 1, z);
 
 		for (int[] dir : DIRS) {
 			int tx = x + dir[0];
@@ -165,6 +199,9 @@ public final class PathSearch {
 			if (!world.isLoaded(tx, tz)) continue;
 			considerLevel(p, tx, y, tz, 1.0);
 			considerStepUp(p, tx, tz, 1.0);
+			if (swimming) {
+				considerSwimOut(p, tx, tz, 1.0);
+			}
 			considerFall(p, tx, tz, 1.0);
 		}
 		for (int[] dir : DIAGONALS) {
@@ -187,17 +224,18 @@ public final class PathSearch {
 		cx = p.x;
 		cz = tz;
 		if (!levelOpen(cx, ty, cz) || !standable(cx, ty, cz)) return;
-		addEdge(p, tx, ty, tz, MoveType.WALK, List.of(), null, 0, DIAGONAL_COST);
+		double cost = DIAGONAL_COST + (water(tx, ty, tz) ? WATER_PENALTY : 0.0);
+		addEdge(p, tx, ty, tz, MoveType.WALK, List.of(), null, 0, cost);
 	}
 
 	private boolean levelOpen(int x, int y, int z) {
-		return world.isPassable(x, y, z) && world.isPassable(x, y + 1, z);
+		return passable(x, y, z) && passable(x, y + 1, z);
 	}
 
-	/** Same block level; mines blocks in the way when mining is enabled. */
+	/** Same block level; mines blocks in the way only when mining is enabled. */
 	private void considerLevel(Pos p, int tx, int ty, int tz, double base) {
-		boolean feetOpen = world.isPassable(tx, ty, tz);
-		boolean headOpen = world.isPassable(tx, ty + 1, tz);
+		boolean feetOpen = passable(tx, ty, tz);
+		boolean headOpen = passable(tx, ty + 1, tz);
 		if (!feetOpen || !headOpen) {
 			if (!options.allowMining) return;
 			List<BlockTarget> breaks = new ArrayList<>(2);
@@ -216,53 +254,65 @@ public final class PathSearch {
 			return;
 		}
 		if (!standable(tx, ty, tz)) return;
-		addEdge(p, tx, ty, tz, MoveType.WALK, List.of(), null, 0, base);
+		double cost = base + (water(tx, ty, tz) ? WATER_PENALTY : 0.0);
+		addEdge(p, tx, ty, tz, MoveType.WALK, List.of(), null, 0, cost);
 	}
 
-	/** Jump up one block, clearing or mining the headroom. */
+	/** Jump up one block. Headroom must already be open, never mined. */
 	private void considerStepUp(Pos p, int tx, int tz, double base) {
 		int y = p.y;
 		int ty = y + 1;
 		if (ty + 1 > world.maxY()) return;
-		List<BlockTarget> breaks = new ArrayList<>(3);
-
-		if (!world.isPassable(p.x, y + 1, p.z)) {
-			if (!canMine(p.x, y + 1, p.z)) return;
-			breaks.add(new BlockTarget(p.x, y + 1, p.z));
-		}
-		if (!world.isSupport(tx, y, tz) || world.isDangerous(tx, y, tz)) {
-			return;
-		}
-		if (!world.isPassable(tx, ty, tz)) {
-			if (!canMine(tx, ty, tz)) return;
-			breaks.add(new BlockTarget(tx, ty, tz));
-		}
-		if (!world.isPassable(tx, ty + 1, tz)) {
-			if (!canMine(tx, ty + 1, tz)) return;
-			breaks.add(new BlockTarget(tx, ty + 1, tz));
-		}
+		if (!passable(p.x, y + 1, p.z)) return;
+		if (!passable(tx, ty, tz) || !passable(tx, ty + 1, tz)) return;
+		int step = flags(tx, y, tz);
+		if ((step & SUPPORT) == 0 || (step & DANGEROUS) != 0) return;
 		if (!safeAround(tx, ty, tz)) return;
-		double cost = base + 0.55 + BREAK_PENALTY * breaks.size() + breakCost(breaks);
-		addEdge(p, tx, ty, tz, MoveType.ASCEND, breaks, null, 0, cost);
+		double cost = base + 0.55 + (water(tx, ty, tz) ? WATER_PENALTY : 0.0);
+		addEdge(p, tx, ty, tz, MoveType.ASCEND, List.of(), null, 0, cost);
 	}
 
-	/** Walk off the edge and drop into the destination column. */
+	/** From a water surface cell, climb out onto a bank one block above the water surface. */
+	private void considerSwimOut(Pos p, int tx, int tz, double base) {
+		int y = p.y;
+		int ty = y + 2;
+		if (ty + 1 > world.maxY()) return;
+		if (!passable(p.x, y + 1, p.z)) return;
+		int bank = flags(tx, y + 1, tz);
+		if ((bank & SUPPORT) == 0 || (bank & DANGEROUS) != 0) return;
+		if (!passable(tx, ty, tz) || !passable(tx, ty + 1, tz)) return;
+		if (!safeAround(tx, ty, tz)) return;
+		addEdge(p, tx, ty, tz, MoveType.ASCEND, List.of(), null, 0, base + SWIM_OUT_COST);
+	}
+
+	/** Walk off the edge and drop into the destination column or water. */
 	private void considerFall(Pos p, int tx, int tz, double base) {
 		int y = p.y;
 		int lowest = Math.max(world.minY() + 1, y - options.maxFall);
 		for (int ty = y - 1; ty >= lowest; ty--) {
-			if (!world.isPassable(tx, ty, tz) || !world.isPassable(tx, ty + 1, tz)) {
+			if (!passable(tx, ty, tz) || !passable(tx, ty + 1, tz)) {
 				return;
 			}
 			if (!safeAround(tx, ty, tz)) {
 				return;
 			}
-			if (world.isSupport(tx, ty - 1, tz)) {
+			if (water(tx, ty, tz)) {
+				// The first water cell met from above is the surface cell.
+				if (!water(tx, ty + 1, tz)) {
+					int fall = y - ty;
+					addEdge(p, tx, ty, tz, MoveType.DESCEND, List.of(), null, fall, base + 0.32 * fall);
+				}
+				return;
+			}
+			if (support(tx, ty - 1, tz)) {
+				if (dangerous(tx, ty - 1, tz)) {
+					return;
+				}
 				int fall = y - ty;
 				addEdge(p, tx, ty, tz, MoveType.DESCEND, List.of(), null, fall, base + 0.32 * fall);
 				return;
 			}
-			if (world.isDangerous(tx, ty - 1, tz)) {
+			if (dangerous(tx, ty - 1, tz)) {
 				return;
 			}
 		}
@@ -276,36 +326,29 @@ public final class PathSearch {
 		int z = p.z;
 		int ny = y + 1;
 		if (ny + 1 > world.maxY()) return;
-		if (!world.isPassable(x, y, z)) return;
+		if (!passable(x, y, z)) return;
 		if (!pillarBase(x, y, z)) return;
-		List<BlockTarget> breaks = new ArrayList<>(1);
-		for (int cy = ny; cy <= ny + 1; cy++) {
-			if (!world.isPassable(x, cy, z)) {
-				if (!canMine(x, cy, z)) return;
-				breaks.add(new BlockTarget(x, cy, z));
-			}
-		}
+		if (!passable(x, ny, z) || !passable(x, ny + 1, z)) return;
 		if (!safeAround(x, ny, z)) return;
-		double cost = PLACE_COST + BREAK_PENALTY * breaks.size() + breakCost(breaks);
-		addEdge(p, x, ny, z, MoveType.PILLAR_UP, breaks, new BlockTarget(x, y, z), 0, cost);
+		addEdge(p, x, ny, z, MoveType.PILLAR_UP, List.of(), new BlockTarget(x, y, z), 0, PLACE_COST);
 	}
 
-	/** Drop one block down the same column, mining the block below if needed. */
+	/** Drop one block down the same column; only when mining is enabled. */
 	private void considerMineDown(Pos p) {
+		if (!options.allowMining) return;
 		int x = p.x;
 		int y = p.y;
 		int z = p.z;
 		int ny = y - 1;
 		if (ny <= world.minY()) return;
-		boolean belowOpen = world.isPassable(x, ny, z);
 		List<BlockTarget> breaks = List.of();
 		double breakCost = 0.0;
-		if (!belowOpen) {
+		if (!passable(x, ny, z)) {
 			if (!canMine(x, ny, z)) return;
 			breaks = List.of(new BlockTarget(x, ny, z));
-			breakCost = world.breakCost(x, ny, z);
+			breakCost = breakCost(x, ny, z);
 		}
-		if (!world.isSupport(x, ny - 1, z) || world.isDangerous(x, ny - 1, z)) return;
+		if (!support(x, ny - 1, z) || dangerous(x, ny - 1, z)) return;
 		if (!safeAround(x, ny, z)) return;
 		double cost = 0.30 + (breaks.isEmpty() ? 0.0 : BREAK_PENALTY + breakCost);
 		addEdge(p, x, ny, z, MoveType.MINE_DOWN, breaks, null, 1, cost);
@@ -320,10 +363,10 @@ public final class PathSearch {
 	private boolean pillarBase(int x, int y, int z) {
 		int limit = Math.max(world.minY() + 1, y - 96);
 		for (int yy = y - 1; yy >= limit; yy--) {
-			if (world.isPassable(x, yy, z)) {
+			if (passable(x, yy, z)) {
 				continue;
 			}
-			return world.isSupport(x, yy, z) && !world.isDangerous(x, yy, z);
+			return support(x, yy, z) && !dangerous(x, yy, z);
 		}
 		return false;
 	}
@@ -334,16 +377,79 @@ public final class PathSearch {
 		edges.add(new Edge(new Pos(tx, ty, tz), move));
 	}
 
-	private boolean canMine(int x, int y, int z) {
-		return options.allowMining
-				&& world.isBreakable(x, y, z)
-				&& !world.isDangerous(x, y, z);
+	private static long packed(int x, int y, int z) {
+		return ((long) (x & 0x3FFFFFF) << 38)
+				| ((long) (z & 0x3FFFFFF) << 12)
+				| (y & 0xFFF);
 	}
 
+	private int flags(int x, int y, int z) {
+		long key = packed(x, y, z);
+		Integer cached = flagCache.get(key);
+		if (cached != null) {
+			return cached;
+		}
+		int value = 0;
+		if (world.isPassable(x, y, z)) value |= PASSABLE;
+		if (world.isSupport(x, y, z)) value |= SUPPORT;
+		if (world.isWater(x, y, z)) value |= WATER;
+		if (world.isDangerous(x, y, z)) value |= DANGEROUS;
+		if (options.allowMining && world.isBreakable(x, y, z)) value |= BREAKABLE;
+		flagCache.put(key, value);
+		return value;
+	}
+
+	private boolean passable(int x, int y, int z) {
+		return (flags(x, y, z) & PASSABLE) != 0;
+	}
+
+	private boolean support(int x, int y, int z) {
+		return (flags(x, y, z) & SUPPORT) != 0;
+	}
+
+	private boolean water(int x, int y, int z) {
+		return (flags(x, y, z) & WATER) != 0;
+	}
+
+	private boolean dangerous(int x, int y, int z) {
+		return (flags(x, y, z) & DANGEROUS) != 0;
+	}
+
+	private boolean canMine(int x, int y, int z) {
+		return options.allowMining
+				&& (flags(x, y, z) & BREAKABLE) != 0
+				&& !dangerous(x, y, z);
+	}
+
+	/**
+	 * Checks the floor and surroundings of a destination. Passability of the
+	 * feet and head cells is checked by the caller, so mined destinations can
+	 * be tested before their blocking cells are removed.
+	 */
 	private boolean standable(int x, int y, int z) {
-		return world.isSupport(x, y - 1, z)
-				&& !world.isDangerous(x, y - 1, z)
-				&& safeAround(x, y, z);
+		long key = packed(x, y, z);
+		Boolean cached = standCache.get(key);
+		if (cached != null) {
+			return cached;
+		}
+		boolean ok;
+		int feet = flags(x, y, z);
+		int below = flags(x, y - 1, z);
+		if ((feet & WATER) != 0) {
+			// Water nodes sit at the top water cell of a column, so the player
+			// swims at the surface instead of planning along the river bed.
+			int head = flags(x, y + 1, z);
+			ok = (head & WATER) == 0
+					&& (below & (SUPPORT | WATER)) != 0
+					&& (below & DANGEROUS) == 0
+					&& safeAround(x, y, z);
+		} else {
+			ok = (below & SUPPORT) != 0
+					&& (below & DANGEROUS) == 0
+					&& safeAround(x, y, z);
+		}
+		standCache.put(key, ok);
+		return ok;
 	}
 
 	/**
@@ -351,23 +457,42 @@ public final class PathSearch {
 	 * layer, including adjacent cells.
 	 */
 	private boolean safeAround(int x, int y, int z) {
-		for (int dx = -1; dx <= 1; dx++) {
-			for (int dz = -1; dz <= 1; dz++) {
+		long key = packed(x, y, z);
+		Boolean cached = safeCache.get(key);
+		if (cached != null) {
+			return cached;
+		}
+		boolean safe = true;
+		for (int dx = -1; dx <= 1 && safe; dx++) {
+			for (int dz = -1; dz <= 1 && safe; dz++) {
 				for (int dy = -1; dy <= 1; dy++) {
 					if (dx == 0 && dz == 0 && dy == -1) continue;
-					if (world.isDangerous(x + dx, y + dy, z + dz)) {
-						return false;
+					if (dangerous(x + dx, y + dy, z + dz)) {
+						safe = false;
+						break;
 					}
 				}
 			}
 		}
-		return true;
+		safeCache.put(key, safe);
+		return safe;
+	}
+
+	private double breakCost(int x, int y, int z) {
+		long key = packed(x, y, z);
+		Double cached = costCache.get(key);
+		if (cached != null) {
+			return cached;
+		}
+		double cost = world.breakCost(x, y, z);
+		costCache.put(key, cost);
+		return cost;
 	}
 
 	private double breakCost(List<BlockTarget> targets) {
 		double total = 0.0;
 		for (BlockTarget target : targets) {
-			total += world.breakCost(target.x(), target.y(), target.z());
+			total += breakCost(target.x(), target.y(), target.z());
 		}
 		return total;
 	}

@@ -14,6 +14,7 @@ class PathSearchTest {
 	private static final char BEDROCK = 'B';
 	private static final char PLANK = 'P';
 	private static final char LAVA = '~';
+	private static final char WATER = 'W';
 
 	private static final class GridWorld implements PathWorld {
 		private final Map<Long, Character> cells = new HashMap<>();
@@ -77,13 +78,19 @@ class PathSearchTest {
 
 		@Override
 		public boolean isPassable(int x, int y, int z) {
-			return cell(x, y, z) == AIR;
+			char c = cell(x, y, z);
+			return c == AIR || c == WATER;
 		}
 
 		@Override
 		public boolean isSupport(int x, int y, int z) {
 			char c = cell(x, y, z);
 			return c == STONE || c == BEDROCK || c == PLANK;
+		}
+
+		@Override
+		public boolean isWater(int x, int y, int z) {
+			return cell(x, y, z) == WATER;
 		}
 
 		@Override
@@ -170,7 +177,7 @@ class PathSearchTest {
 		assertTrue(up.moves().stream().anyMatch(m -> m.type() == MoveType.ASCEND));
 
 		GridWorld dropWorld = flatWorld().box(3, 0, -5, 5, 2, 5, STONE);
-		PathResult down = solve(dropWorld, 0, 3, 0, Goal.exact(4, 3, 0), PathSearch.Options.defaults());
+		PathResult down = solve(dropWorld, 4, 3, 0, Goal.exact(0, 0, 0), PathSearch.Options.defaults());
 		assertTrue(down.found(), down.reason());
 		assertTrue(down.moves().stream().anyMatch(m -> m.type() == MoveType.DESCEND && m.fall() == 3));
 	}
@@ -289,5 +296,82 @@ class PathSearchTest {
 		assertEquals(20, result.moves().size());
 		assertTrue(result.moves().stream().allMatch(m -> m.type() == MoveType.WALK && m.isDiagonal()));
 		assertTrue(result.expandedNodes() < 200, "expanded " + result.expandedNodes());
+	}
+
+	@Test
+	void detoursAroundATwoBlockGap() {
+		GridWorld world = flatWorld();
+		// Two missing floor columns straight ahead, with solid ground around them.
+		world.box(3, -4, -1, 4, -1, 1, AIR);
+		PathResult result = solve(world, 0, 0, 0, Goal.exact(7, 0, 0), PathSearch.Options.defaults());
+		assertTrue(result.found(), result.reason());
+		assertTrue(result.moves().stream().allMatch(m -> m.toY() == 0));
+		assertTrue(result.moves().stream().noneMatch(m ->
+				m.toX() >= 3 && m.toX() <= 4 && m.toZ() >= -1 && m.toZ() <= 1));
+		assertTrue(result.moves().size() <= 10, "moves " + result.moves().size());
+		assertTrue(result.expandedNodes() < 300, "expanded " + result.expandedNodes());
+	}
+
+	@Test
+	void crossesWaterDirectlyInsteadOfDetouring() {
+		GridWorld world = flatWorld();
+		// A one block deep river running across the whole loaded area.
+		world.box(2, -2, -20, 4, -2, 20, STONE);
+		world.box(2, -1, -20, 4, -1, 20, WATER);
+		PathResult result = solve(world, 0, 0, 0, Goal.exact(6, 0, 0), PathSearch.Options.defaults());
+		assertTrue(result.found(), result.reason());
+		assertTrue(result.moves().stream().anyMatch(m -> m.toX() >= 2 && m.toX() <= 4 && m.toY() == -1));
+		assertTrue(result.moves().stream().noneMatch(m -> m.toZ() != 0));
+		assertTrue(result.expandedNodes() < 100, "expanded " + result.expandedNodes());
+	}
+
+	@Test
+	void swimsAcrossDeepWaterAtTheSurface() {
+		GridWorld world = flatWorld();
+		// A two block deep river: water surface at y=-1, bed at y=-3.
+		world.box(2, -2, -20, 4, -1, 20, AIR);
+		world.box(2, -3, -20, 4, -3, 20, STONE);
+		world.box(2, -2, -20, 4, -1, 20, WATER);
+		PathResult result = solve(world, 0, 0, 0, Goal.exact(6, 0, 0), PathSearch.Options.defaults());
+		assertTrue(result.found(), result.reason());
+		assertTrue(result.moves().stream().anyMatch(m -> m.toX() >= 2 && m.toX() <= 4 && m.toY() == -1 && m.toZ() == 0));
+		assertTrue(result.moves().stream().noneMatch(m -> m.toY() < -1));
+		assertTrue(result.expandedNodes() < 150, "expanded " + result.expandedNodes());
+	}
+
+	@Test
+	void progressGoalDetoursAroundAGap() {
+		GridWorld world = flatWorld();
+		world.box(3, -4, -1, 4, -1, 1, AIR);
+		PathResult result = solve(world, 0, 0, 0, Goal.horizontalWithin(20, 0, 15.0),
+				PathSearch.Options.defaults());
+		assertTrue(result.found(), result.reason());
+		assertTrue(result.moves().stream().noneMatch(m ->
+				m.toX() >= 3 && m.toX() <= 4 && m.toZ() >= -1 && m.toZ() <= 1));
+		assertTrue(result.moves().size() <= 10, "moves " + result.moves().size());
+		assertTrue(result.expandedNodes() < 300, "expanded " + result.expandedNodes());
+	}
+
+	@Test
+	void liftsASubmergedWaterStartToTheSurface() {
+		GridWorld world = flatWorld();
+		// A two block deep channel with the water surface at y=-1 and the bed at y=-3.
+		world.box(1, -1, -20, 3, -1, 20, AIR);
+		world.box(1, -3, -20, 3, -3, 20, STONE);
+		world.box(1, -2, -20, 3, -1, 20, WATER);
+		PathResult result = solve(world, 2, -2, 0, Goal.exact(6, 0, 0), PathSearch.Options.defaults());
+		assertTrue(result.found(), result.reason());
+		assertEquals(-1, result.moves().get(0).fromY());
+		assertTrue(result.moves().stream().anyMatch(m -> m.type() == MoveType.ASCEND && m.toY() == 0));
+	}
+
+	@Test
+	void progressGoalStopsAfterMakingAdvance() {
+		GridWorld world = flatWorld();
+		PathResult result = solve(world, 0, 0, 0, Goal.horizontalWithin(20, 0, 16.0),
+				PathSearch.Options.defaults());
+		assertTrue(result.found(), result.reason());
+		assertTrue(result.moves().size() <= 5, "moves " + result.moves().size());
+		assertTrue(result.expandedNodes() < 50, "expanded " + result.expandedNodes());
 	}
 }

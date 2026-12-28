@@ -67,8 +67,12 @@ public final class ClientPathWorld implements PathWorld {
 		if (state.is(Blocks.COBWEB) || state.is(Blocks.SCAFFOLDING)) {
 			return false;
 		}
-		if (!state.getFluidState().isEmpty()) {
-			return false;
+		FluidState fluid = state.getFluidState();
+		if (!fluid.isEmpty()) {
+			// Water is traversable. Waterlogged solids keep their collision shape
+			// and stay blocked, while plain water columns are open.
+			return fluid.getType().isSame(Fluids.WATER)
+					&& state.getCollisionShape(this.level, new BlockPos(x, y, z)).isEmpty();
 		}
 		return state.getCollisionShape(this.level, new BlockPos(x, y, z)).isEmpty();
 	}
@@ -83,6 +87,18 @@ public final class ClientPathWorld implements PathWorld {
 			return false;
 		}
 		return state.isCollisionShapeFullBlock(this.level, new BlockPos(x, y, z));
+	}
+
+	@Override
+	public boolean isWater(int x, int y, int z) {
+		if (!isLoaded(x, z)) {
+			return false;
+		}
+		BlockState state = state(x, y, z);
+		FluidState fluid = state.getFluidState();
+		return !fluid.isEmpty()
+				&& fluid.getType().isSame(Fluids.WATER)
+				&& state.getCollisionShape(this.level, new BlockPos(x, y, z)).isEmpty();
 	}
 
 	@Override

@@ -9,11 +9,32 @@ public interface PathWorld {
 
 	int maxY();
 
-	/** No collision and not a fluid or hazard: a player body can occupy it. */
+	/** No collision and not a hazard: a player body can occupy it. Water counts as passable. */
 	boolean isPassable(int x, int y, int z);
 
-	/** A full block top that can be stood on. */
+	/** A full block top that can be stood on. Water is not a support block. */
 	boolean isSupport(int x, int y, int z);
+
+	/** True for ordinary water, which the player can wade through or swim across. */
+	default boolean isWater(int x, int y, int z) {
+		return false;
+	}
+
+	/**
+	 * True when the feet cell at this position is open and the player can rest
+	 * there: either standing on a solid block or swimming at the water surface.
+	 */
+	default boolean isStandingSpot(int x, int y, int z) {
+		if (!isPassable(x, y, z) || !isPassable(x, y + 1, z)) {
+			return false;
+		}
+		if (isWater(x, y, z)) {
+			return !isWater(x, y + 1, z)
+					&& (isSupport(x, y - 1, z) || isWater(x, y - 1, z))
+					&& !isDangerous(x, y - 1, z);
+		}
+		return isSupport(x, y - 1, z) && !isDangerous(x, y - 1, z);
+	}
 
 	/** Blocks or fluids that must not be stood in, touched, or broken into. */
 	boolean isDangerous(int x, int y, int z);
