@@ -44,8 +44,9 @@ public final class AimController {
 		this.mc = mc;
 		this.timing = timing;
 		this.abcurves = new AbcurvesBackend(configDir, modVersion);
-		this.internalSensitivity = Sensitivity.degreesPerCount(sensitivity());
-		this.internal = new InternalAimModel(this.internalSensitivity, timing.random().nextLong());
+		// Client entrypoints run before Minecraft.options exists, so the
+		// internal model is created lazily once a task first asks for aim.
+		this.internalSensitivity = Double.NaN;
 		this.abcurves.startWarmup();
 	}
 
@@ -136,22 +137,26 @@ public final class AimController {
 
 	private InternalAimModel.Counts internalStep(float yaw, float pitch) {
 		this.sidecarMode = false;
-		double sens = sensitivity();
-		if (Math.abs(this.internalSensitivity - sens) > 1.0e-9) {
-			LocalPlayer player = this.mc.player;
-			resetInternal(player.getYRot(), player.getXRot());
+		LocalPlayer player = this.mc.player;
+		if (!ensureInternal(sensitivity()) && player != null) {
+			this.internal.reset(player.getYRot(), player.getXRot());
 		}
 		this.internal.setTarget(yaw, pitch, true);
 		this.internalSteps++;
 		return this.internal.step();
 	}
 
-	private void resetInternal(float yaw, float pitch) {
-		double sens = sensitivity();
-		if (Math.abs(this.internalSensitivity - sens) > 1.0e-9 || this.internal == null) {
-			this.internalSensitivity = Sensitivity.degreesPerCount(sens);
-			this.internal = new InternalAimModel(this.internalSensitivity, timing.random().nextLong());
+	private boolean ensureInternal(double sens) {
+		if (this.internal != null && Math.abs(this.internalSensitivity - sens) <= 1.0e-9) {
+			return true;
 		}
+		this.internalSensitivity = Sensitivity.degreesPerCount(sens);
+		this.internal = new InternalAimModel(this.internalSensitivity, timing.random().nextLong());
+		return false;
+	}
+
+	private void resetInternal(float yaw, float pitch) {
+		ensureInternal(sensitivity());
 		this.internal.reset(yaw, pitch);
 	}
 
