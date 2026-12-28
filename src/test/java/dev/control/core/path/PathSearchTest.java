@@ -1,0 +1,242 @@
+package dev.control.core.path;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.HashMap;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+
+class PathSearchTest {
+	private static final char AIR = '.';
+	private static final char STONE = '#';
+	private static final char BEDROCK = 'B';
+	private static final char PLANK = 'P';
+	private static final char LAVA = '~';
+
+	private static final class GridWorld implements PathWorld {
+		private final Map<Long, Character> cells = new HashMap<>();
+		private boolean scaffold;
+		private int minY = -4;
+		private int maxY = 20;
+
+		GridWorld set(int x, int y, int z, char value) {
+			if (value == AIR) {
+				cells.remove(key(x, y, z));
+			} else {
+				cells.put(key(x, y, z), value);
+			}
+			return this;
+		}
+
+		GridWorld box(int x1, int y1, int z1, int x2, int y2, int z2, char value) {
+			for (int x = Math.min(x1, x2); x <= Math.max(x1, x2); x++) {
+				for (int y = Math.min(y1, y2); y <= Math.max(y1, y2); y++) {
+					for (int z = Math.min(z1, z2); z <= Math.max(z1, z2); z++) {
+						set(x, y, z, value);
+					}
+				}
+			}
+			return this;
+		}
+
+		GridWorld scaffold(boolean value) {
+			this.scaffold = value;
+			return this;
+		}
+
+		private char cell(int x, int y, int z) {
+			return cells.getOrDefault(key(x, y, z), AIR);
+		}
+
+		private static long key(int x, int y, int z) {
+			return ((long) (x & 0x3FFFFFF) << 38) | ((long) (z & 0x3FFFFFF) << 12) | (y & 0xFFF);
+		}
+
+		@Override
+		public int minY() {
+			return minY;
+		}
+
+		@Override
+		public int maxY() {
+			return maxY;
+		}
+
+		@Override
+		public boolean isPassable(int x, int y, int z) {
+			return cell(x, y, z) == AIR;
+		}
+
+		@Override
+		public boolean isSupport(int x, int y, int z) {
+			char c = cell(x, y, z);
+			return c == STONE || c == BEDROCK || c == PLANK;
+		}
+
+		@Override
+		public boolean isDangerous(int x, int y, int z) {
+			return cell(x, y, z) == LAVA;
+		}
+
+		@Override
+		public boolean isBreakable(int x, int y, int z) {
+			char c = cell(x, y, z);
+			return c == STONE || c == PLANK;
+		}
+
+		@Override
+		public double breakCost(int x, int y, int z) {
+			char c = cell(x, y, z);
+			if (c == PLANK) return 0.3;
+			if (c == STONE) return 1.0;
+			return 0.0;
+		}
+
+		@Override
+		public boolean hasScaffold() {
+			return scaffold;
+		}
+	}
+
+	private static PathResult solve(PathWorld world, int sx, int sy, int sz, Goal goal, PathSearch.Options options) {
+		PathSearch search = new PathSearch(world, sx, sy, sz, goal, options);
+		int guard = 0;
+		while (!search.isDone() && guard++ < 10_000) {
+			search.step(2_000);
+		}
+		return search.result();
+	}
+
+	/** A flat stone floor at y=-1 with air above. */
+	private static GridWorld flatWorld() {
+		return new GridWorld().box(-20, -1, -20, 40, -1, 20, STONE);
+	}
+
+	@Test
+	void walksAcrossFlatGround() {
+		GridWorld world = flatWorld();
+		PathResult result = solve(world, 0, 0, 0, Goal.exact(6, 0, 0), PathSearch.Options.defaults());
+		assertTrue(result.found(), result.reason());
+		assertEquals(6, result.moves().size());
+		assertTrue(result.moves().stream().allMatch(m -> m.type() == MoveType.WALK && !m.needsBreaks()));
+	}
+
+	@Test
+	void avoidsHazardCompletely() {
+		GridWorld world = flatWorld();
+		// A one block wide safe corridor edged by lava on both sides, ending at lava.
+		world.box(-1, -1, -1, 6, 3, 1, AIR);
+		world.box(-6, 0, -1, 10, 2, 1, STONE);
+		world.box(-6, 0, -3, 10, 2, -2, LAVA);
+		world.box(-6, 0, 2, 10, 2, 3, LAVA);
+		world.box(7, 0, -1, 7, 2, 1, LAVA);
+		// Clear the corridor interior again above the floor.
+		world.box(-6, 0, -1, 6, 2, 1, AIR);
+		PathSearch.Options options = PathSearch.Options.defaults().withPillar(false);
+		PathResult result = solve(world, 0, 0, 0, Goal.exact(6, 0, 0), options);
+		assertFalse(result.found(), "corridor ends at lava and edges are hazards");
+	}
+
+	@Test
+	void walksASafeCorridorBesideLava() {
+		GridWorld world = flatWorld();
+		world.box(-1, 0, -1, 6, 2, 1, AIR);
+		world.box(0, 0, 2, 6, 2, 4, LAVA);
+		PathSearch.Options options = PathSearch.Options.defaults().withPillar(false);
+		PathResult result = solve(world, 0, 0, 0, Goal.exact(6, 0, 0), options);
+		assertTrue(result.found(), result.reason());
+		// Lava at z=2 touches z=1, so the path must keep to z=0 or z=-1.
+		assertTrue(result.moves().stream().allMatch(m -> m.toZ() <= 0));
+	}
+
+	@Test
+	void stepsUpAndDrops() {
+		GridWorld world = flatWorld().box(3, 0, -5, 5, 0, 5, STONE);
+		PathResult up = solve(world, 0, 0, 0, Goal.exact(4, 1, 0), PathSearch.Options.defaults());
+		assertTrue(up.found(), up.reason());
+		assertTrue(up.moves().stream().anyMatch(m -> m.type() == MoveType.ASCEND));
+
+		GridWorld dropWorld = flatWorld().box(3, 0, -5, 5, 2, 5, STONE);
+		PathResult down = solve(dropWorld, 0, 3, 0, Goal.exact(4, 3, 0), PathSearch.Options.defaults());
+		assertTrue(down.found(), down.reason());
+		assertTrue(down.moves().stream().anyMatch(m -> m.type() == MoveType.DESCEND && m.fall() == 3));
+	}
+
+	@Test
+	void refusesFallsOverTheConfiguredLimit() {
+		GridWorld world = new GridWorld();
+		world.box(-2, -1, -2, 8, -1, 2, STONE);
+		// High platform at y=4, destination 5 blocks lower.
+		world.box(-2, 4, -2, 1, 4, 2, STONE);
+		world.box(-2, 0, -3, 8, 0, 3, AIR);
+		PathSearch.Options options = new PathSearch.Options(3, true, false, 50_000);
+		PathResult result = solve(world, 0, 5, 0, Goal.exact(6, 0, 0), options);
+		assertFalse(result.found());
+	}
+
+	@Test
+	void minesThroughWallOnlyWhenAllowed() {
+		GridWorld world = flatWorld();
+		// Workroom: interior x in [-2, 2], z in [-2, 2], y in [0, 3].
+		world.box(-3, 0, -3, 2, 4, 3, BEDROCK);
+		world.box(-2, 0, -2, 2, 3, 2, AIR);
+		// Stone wall closing the room on the +x side.
+		world.box(3, 0, -3, 3, 4, 3, STONE);
+		world.box(2, 0, -2, 2, 3, 2, AIR);
+
+		PathSearch.Options mining = new PathSearch.Options(3, true, false, 50_000);
+		PathResult tunnel = solve(world, 0, 0, 0, Goal.exact(6, 0, 0), mining);
+		assertTrue(tunnel.found(), tunnel.reason());
+		assertTrue(tunnel.moves().stream().anyMatch(PathMove::needsBreaks));
+
+		PathSearch.Options noMining = new PathSearch.Options(3, false, false, 50_000);
+		PathResult blocked = solve(world, 0, 0, 0, Goal.exact(6, 0, 0), noMining);
+		assertFalse(blocked.found());
+	}
+
+	@Test
+	void pillarsUpWithScaffold() {
+		GridWorld world = flatWorld().box(4, 0, -4, 4, 5, 4, STONE);
+		world.box(-1, 0, -1, 2, 6, 1, AIR);
+		PathSearch.Options options = new PathSearch.Options(3, false, true, 50_000);
+
+		GridWorld withBlocks = world.scaffold(true);
+		PathResult result = solve(withBlocks, 0, 0, 0, Goal.exact(0, 3, 0), options);
+		assertTrue(result.found(), result.reason());
+		assertEquals(3, result.moves().stream().filter(m -> m.type() == MoveType.PILLAR_UP).count());
+
+		GridWorld withoutBlocks = world.scaffold(false);
+		PathResult failed = solve(withoutBlocks, 0, 0, 0, Goal.exact(0, 3, 0), options);
+		assertFalse(failed.found());
+	}
+
+	@Test
+	void minesDownAShaft() {
+		GridWorld world = new GridWorld();
+		world.box(-4, -1, -4, 4, -1, 4, STONE);
+		// Roof platform at y=6, with the player starting on top at feet y=7.
+		world.box(-4, 6, -4, 4, 6, 4, STONE);
+		// Bedrock ring around the central column, from the floor to the roof.
+		world.box(-1, 0, -1, 1, 6, 1, BEDROCK);
+		world.box(0, 0, 0, 0, 6, 0, STONE);
+		world.box(0, 0, 0, 0, 0, 0, STONE);
+		// The ring is solid, so the interior must be restored around the column.
+		// Only the central column can be entered, from above.
+		PathSearch.Options options = new PathSearch.Options(3, true, false, 50_000);
+		PathResult result = solve(world, 0, 7, 0, Goal.exact(0, 1, 0), options);
+		assertTrue(result.found(), result.reason());
+		assertEquals(6, result.moves().stream().filter(m -> m.type() == MoveType.MINE_DOWN).count());
+		assertTrue(result.moves().stream().allMatch(m -> m.type() == MoveType.MINE_DOWN && m.needsBreaks()));
+	}
+
+	@Test
+	void usesDiagonalSteps() {
+		GridWorld world = flatWorld();
+		PathResult result = solve(world, 0, 0, 0, Goal.exact(4, 0, 4), PathSearch.Options.defaults());
+		assertTrue(result.found(), result.reason());
+		assertEquals(4, result.moves().size());
+		assertTrue(result.moves().stream().allMatch(PathMove::isDiagonal));
+	}
+}

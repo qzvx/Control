@@ -1,0 +1,23 @@
+{
+	"schemaVersion": 1,
+	"id": "control",
+	"version": "${version}",
+	"name": "Control",
+	"description": "Client-side pathfinding, mining and building automation with a human input layer.",
+	"authors": [
+		"control"
+	],
+	"license": "LGPL-3.0-or-later",
+	"environment": "client",
+	"entrypoints": {
+		"client": [
+			"dev.control.client.ControlClient"
+		]
+	},
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.3",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}
