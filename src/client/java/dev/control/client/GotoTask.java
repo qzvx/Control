@@ -4,27 +4,42 @@ import dev.control.core.path.FrontierPath;
 import dev.control.core.path.Goal;
 import dev.control.core.path.PathSearch;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 
 /**
- * Walks to an exact block position. When the destination chunk is not loaded
- * yet, the task advances in stages toward a point inside the loaded area; as
- * the player moves and the server sends new chunks, each stage reaches farther
- * until the destination itself is loaded and becomes the exact goal.
+ * Walks to an exact block position. Long trips are split into short stages
+ * toward points on the line to the destination, so the player starts moving
+ * after a small search and the next chunks load while walking. Once the
+ * destination is loaded and close, the exact block becomes the goal.
  */
 public final class GotoTask implements BotTask {
+	/** Horizontal distance within which the exact destination becomes the goal. */
+	private static final double EXACT_RADIUS = 16.0;
+	/** First stage length; short so the first search finishes within a few ticks. */
+	private static final double FIRST_STAGE = 16.0;
+	private static final double MIN_STAGE = 8.0;
+	private static final double MAX_STAGE = FrontierPath.DEFAULT_ADVANCE;
+	private static final double STAGE_GOAL_RADIUS = 2.0;
+	private static final int STAGE_MAX_NODES = 16_000;
+	/** Ticks without movement keys before starting the next stage, to stop sliding. */
+	private static final int SETTLE_TICKS = 2;
+
 	private final int x;
 	private final int y;
 	private final int z;
 	private final PathSearch.Options options = PathSearch.Options.defaults();
+	private final PathSearch.Options stageOptions = new PathSearch.Options(
+			this.options.maxFall(), this.options.allowMining(), this.options.allowPillar(), STAGE_MAX_NODES);
 
 	private PathFollower follower;
 	private int reactionTicks = -1;
+	private int settleTicks;
 	private boolean headingToDestination;
 	private int waypointX;
 	private int waypointZ;
-	private double stageAdvance = FrontierPath.DEFAULT_ADVANCE;
+	private double stageAdvance = FIRST_STAGE;
 	private String failure;
 
 	public GotoTask(int x, int y, int z) {
@@ -42,42 +57,66 @@ public final class GotoTask implements BotTask {
 			this.reactionTicks--;
 			return TaskStatus.RUNNING;
 		}
+		if (this.settleTicks > 0) {
+			this.settleTicks--;
+			return TaskStatus.RUNNING;
+		}
 
 		ClientLevel level = ctx.level();
-		boolean destinationLoaded = chunkLoaded(level, this.x, this.z);
-		boolean goalStale = this.follower != null
-				&& (this.headingToDestination != destinationLoaded
-						|| !chunkLoaded(level,
-								this.headingToDestination ? this.x : this.waypointX,
-								this.headingToDestination ? this.z : this.waypointZ));
-		if (goalStale) {
-			this.follower.cancel(ctx);
-			this.follower = null;
+		LocalPlayer player = ctx.player();
+		BlockPos feet = player.blockPosition();
+
+		if (this.follower != null) {
+			boolean stale = this.headingToDestination
+					? !chunkLoaded(level, this.x, this.z)
+					: !chunkLoaded(level, this.waypointX, this.waypointZ);
+			if (stale) {
+				this.follower.cancel(ctx);
+				this.follower = null;
+			}
 		}
+
 		if (this.follower == null) {
-			BlockPos feet = ctx.player().blockPosition();
+			boolean destinationLoaded = chunkLoaded(level, this.x, this.z);
+			double horizontal = Math.hypot(this.x - (feet.getX() + 0.5), this.z - (feet.getZ() + 0.5));
+			ClientPathWorld world = new ClientPathWorld(level, player);
 			Goal goal;
-			if (destinationLoaded) {
+			if (destinationLoaded && horizontal <= EXACT_RADIUS) {
 				this.headingToDestination = true;
-				this.stageAdvance = FrontierPath.DEFAULT_ADVANCE;
 				goal = Goal.exact(this.x, this.y, this.z);
 			} else {
-				FrontierPath.Loaded loaded = (wx, wz, needNeighbors) ->
-						loadedForWaypoint(level, wx, wz, needNeighbors);
+				int feetY = feet.getY();
+				FrontierPath.Candidate candidate = (wx, wz, strict) ->
+						loadedForWaypoint(level, wx, wz, strict)
+								&& standableNear(world, wx, wz, feetY);
 				FrontierPath.Point waypoint = FrontierPath.choose(
-						feet.getX(), feet.getZ(), this.x, this.z, loaded, this.stageAdvance);
-				if (waypoint == null) {
-					// The loaded area around the player is too small to advance
-					// yet; give the client a few ticks to receive chunks.
-					return TaskStatus.RUNNING;
+						feet.getX(), feet.getZ(), this.x, this.z, candidate, this.stageAdvance);
+				if (waypoint == null && this.stageAdvance < MAX_STAGE) {
+					// A river or ravine may cover the whole short stage. Look
+					// farther ahead for a standable landing point before waiting.
+					waypoint = FrontierPath.choose(
+							feet.getX(), feet.getZ(), this.x, this.z, candidate, MAX_STAGE);
+					if (waypoint != null) {
+						this.stageAdvance = MAX_STAGE;
+					}
 				}
-				this.headingToDestination = false;
-				this.waypointX = waypoint.x();
-				this.waypointZ = waypoint.z();
-				goal = Goal.column(waypoint.x(), waypoint.z());
+				if (waypoint == null) {
+					if (!destinationLoaded) {
+						// The loaded area around the player has no usable point
+						// ahead yet; give the client a few ticks to receive chunks.
+						return TaskStatus.RUNNING;
+					}
+					this.headingToDestination = true;
+					goal = Goal.exact(this.x, this.y, this.z);
+				} else {
+					this.headingToDestination = false;
+					this.waypointX = waypoint.x();
+					this.waypointZ = waypoint.z();
+					goal = Goal.horizontalWithin(waypoint.x(), waypoint.z(), STAGE_GOAL_RADIUS);
+				}
 			}
-			ClientPathWorld world = new ClientPathWorld(level, ctx.player());
-			this.follower = new PathFollower(world, goal, this.options);
+			this.follower = new PathFollower(world, goal,
+					this.headingToDestination ? this.options : this.stageOptions);
 			this.follower.start(feet);
 		}
 
@@ -86,24 +125,48 @@ public final class GotoTask implements BotTask {
 			if (this.headingToDestination) {
 				return TaskStatus.DONE;
 			}
+			growStage(this.follower.lastExpanded());
 			this.follower = null;
-			this.stageAdvance = FrontierPath.DEFAULT_ADVANCE;
+			this.settleTicks = SETTLE_TICKS;
 			return TaskStatus.RUNNING;
 		}
 		if (result == PathFollower.Result.FAILED) {
 			String why = this.follower.failure();
-			if (!this.headingToDestination && why != null && why.startsWith("no path (no path")
-					&& this.stageAdvance > 24.0) {
+			if (!this.headingToDestination && this.stageAdvance > MIN_STAGE) {
 				// The straight staging point may sit on water or a cliff.
 				// Pull the next stage closer and try a reachable spot.
-				this.stageAdvance = Math.max(24.0, this.stageAdvance * 0.5);
+				this.stageAdvance = Math.max(MIN_STAGE, this.stageAdvance * 0.5);
 				this.follower = null;
+				this.settleTicks = SETTLE_TICKS;
 				return TaskStatus.RUNNING;
 			}
 			this.failure = why;
 			return TaskStatus.FAILED;
 		}
 		return TaskStatus.RUNNING;
+	}
+
+	/** Grows the next stage while searches stay cheap and shrinks it when they get expensive. */
+	private void growStage(int expanded) {
+		if (expanded <= 2_500) {
+			this.stageAdvance = Math.min(MAX_STAGE, this.stageAdvance * 2.0);
+		} else if (expanded > 8_000) {
+			this.stageAdvance = Math.max(MIN_STAGE, this.stageAdvance * 0.6);
+		}
+	}
+
+	private static boolean standableNear(ClientPathWorld world, int x, int z, int feetY) {
+		for (int dy = 0; dy <= 6; dy++) {
+			if (standable(world, x, feetY + dy, z) || standable(world, x, feetY - dy, z)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean standable(ClientPathWorld world, int x, int y, int z) {
+		return world.isSupport(x, y - 1, z) && !world.isDangerous(x, y - 1, z)
+				&& world.isPassable(x, y, z) && world.isPassable(x, y + 1, z);
 	}
 
 	private static boolean loadedForWaypoint(ClientLevel level, int x, int z, boolean requireNeighbors) {

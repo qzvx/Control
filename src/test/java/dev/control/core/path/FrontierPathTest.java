@@ -8,9 +8,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.junit.jupiter.api.Test;
 
 class FrontierPathTest {
-	private static FrontierPath.Loaded region(int minX, int maxX, int minZ, int maxZ) {
-		return (x, z, requireNeighbors) -> {
-			int margin = requireNeighbors ? 1 : 0;
+	private static FrontierPath.Candidate region(int minX, int maxX, int minZ, int maxZ) {
+		return (x, z, strict) -> {
+			int margin = strict ? 1 : 0;
 			return x >= minX + margin && x <= maxX - margin
 					&& z >= minZ + margin && z <= maxZ - margin;
 		};
@@ -37,6 +37,14 @@ class FrontierPathTest {
 		FrontierPath.Point point = FrontierPath.choose(0, 0, 1000, 0, region(-1000, 1000, -100, 100), 64.0);
 		assertNotNull(point);
 		assertEquals(64, point.x());
+		assertEquals(0, point.z());
+	}
+
+	@Test
+	void allowsShortStagingSteps() {
+		FrontierPath.Point point = FrontierPath.choose(0, 0, 1000, 0, region(-1000, 1000, -100, 100), 8.0);
+		assertNotNull(point);
+		assertEquals(8, point.x());
 		assertEquals(0, point.z());
 	}
 

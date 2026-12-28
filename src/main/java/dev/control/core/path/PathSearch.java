@@ -24,11 +24,12 @@ public final class PathSearch {
 		}
 	}
 
+	// Cardinal steps only. A diagonal step crosses a block corner, and a
+	// walking player who enters a block near one face cannot reliably cross
+	// the next corner into the diagonal neighbor without clipping a side block.
 	private static final int[][] DIRS = {
-			{1, 0}, {-1, 0}, {0, 1}, {0, -1},
-			{1, 1}, {1, -1}, {-1, 1}, {-1, -1}
+			{1, 0}, {-1, 0}, {0, 1}, {0, -1}
 	};
-	private static final double DIAGONAL = 1.4142135623730951;
 	private static final double BREAK_PENALTY = 0.18;
 	private static final double PLACE_COST = 2.2;
 
@@ -155,22 +156,12 @@ public final class PathSearch {
 		int z = p.z;
 
 		for (int[] dir : DIRS) {
-			int dx = dir[0];
-			int dz = dir[1];
-			int tx = x + dx;
-			int tz = z + dz;
+			int tx = x + dir[0];
+			int tz = z + dir[1];
 			if (!world.isLoaded(tx, tz)) continue;
-			boolean diagonal = dx != 0 && dz != 0;
-			if (diagonal && (!cornerOpen(x + dx, y, z) || !cornerOpen(x, y, z + dz))) {
-				continue;
-			}
-			double base = diagonal ? DIAGONAL : 1.0;
-			considerLevel(p, tx, y, tz, base);
-			if (!diagonal) {
-				// Jumping up a diagonal step cannot clear the corner reliably.
-				considerStepUp(p, tx, tz, base);
-			}
-			considerFall(p, tx, tz, base);
+			considerLevel(p, tx, y, tz, 1.0);
+			considerStepUp(p, tx, tz, 1.0);
+			considerFall(p, tx, tz, 1.0);
 		}
 
 		considerPillarUp(p);
@@ -329,16 +320,9 @@ public final class PathSearch {
 				&& safeAround(x, y, z);
 	}
 
-	private boolean cornerOpen(int x, int y, int z) {
-		return world.isPassable(x, y, z)
-				&& world.isPassable(x, y + 1, z)
-				&& world.isSupport(x, y - 1, z)
-				&& safeAround(x, y, z);
-	}
-
 	/**
 	 * Rejects destinations that touch a hazard in the feet, head, or support
-	 * layer, including diagonally adjacent cells.
+	 * layer, including adjacent cells.
 	 */
 	private boolean safeAround(int x, int y, int z) {
 		for (int dx = -1; dx <= 1; dx++) {

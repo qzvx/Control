@@ -252,11 +252,20 @@ class PathSearchTest {
 	}
 
 	@Test
-	void usesDiagonalSteps() {
+	void staysOnCardinalSteps() {
 		GridWorld world = flatWorld();
 		PathResult result = solve(world, 0, 0, 0, Goal.exact(4, 0, 4), PathSearch.Options.defaults());
 		assertTrue(result.found(), result.reason());
-		assertEquals(4, result.moves().size());
-		assertTrue(result.moves().stream().allMatch(PathMove::isDiagonal));
+		assertEquals(8, result.moves().size());
+		assertTrue(result.moves().stream().allMatch(m -> !m.isDiagonal()));
+	}
+
+	@Test
+	void expandsFewNodesOnALongDiagonalTrip() {
+		GridWorld world = flatWorld();
+		PathResult result = solve(world, 0, 0, 0, Goal.exact(20, 0, 20), PathSearch.Options.defaults());
+		assertTrue(result.found(), result.reason());
+		assertEquals(40, result.moves().size());
+		assertTrue(result.expandedNodes() < 200, "expanded " + result.expandedNodes());
 	}
 }

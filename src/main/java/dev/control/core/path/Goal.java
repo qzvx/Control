@@ -15,7 +15,7 @@ public interface Goal {
 
 			@Override
 			public double heuristic(int px, int py, int pz) {
-				return octile(px - x, py - y, pz - z);
+				return cardinal(px - x, py - y, pz - z);
 			}
 
 			@Override
@@ -34,11 +34,7 @@ public interface Goal {
 
 			@Override
 			public double heuristic(int px, int py, int pz) {
-				double dx = Math.abs(px - x);
-				double dz = Math.abs(pz - z);
-				double diagonal = Math.min(dx, dz);
-				double straight = Math.max(dx, dz) - diagonal;
-				return diagonal * 1.41421356 + straight;
+				return Math.abs(px - x) + Math.abs(pz - z);
 			}
 
 			@Override
@@ -60,7 +56,7 @@ public interface Goal {
 
 			@Override
 			public double heuristic(int px, int py, int pz) {
-				return Math.max(0.0, octile(px - x, py - y, pz - z) - radius);
+				return Math.max(0.0, cardinal(px - x, py - y, pz - z) - radius * 1.65);
 			}
 
 			@Override
@@ -81,9 +77,7 @@ public interface Goal {
 
 			@Override
 			public double heuristic(int px, int py, int pz) {
-				double dx = px - x;
-				double dz = pz - z;
-				return Math.max(0.0, Math.hypot(dx, dz) - radius);
+				return Math.max(0.0, Math.abs(px - x) + Math.abs(pz - z) - Math.sqrt(2.0) * radius);
 			}
 
 			@Override
@@ -93,11 +87,8 @@ public interface Goal {
 		};
 	}
 
-	/** Octile distance in blocks, the horizontal part scaled for diagonals. */
-	private static double octile(int dx, int dy, int dz) {
-		double ax = Math.abs(dx);
-		double az = Math.abs(dz);
-		double horizontal = Math.max(ax, az) + (Math.sqrt(2.0) - 1.0) * Math.min(ax, az);
-		return horizontal + 0.85 * Math.abs(dy);
+	/** Cardinal-step distance in blocks with a discounted vertical term. */
+	private static double cardinal(int dx, int dy, int dz) {
+		return Math.abs(dx) + Math.abs(dz) + 0.85 * Math.abs(dy);
 	}
 }

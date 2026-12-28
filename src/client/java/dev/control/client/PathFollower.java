@@ -38,6 +38,7 @@ public final class PathFollower {
 	private String failure;
 	private String replanReason = "";
 	private int replans;
+	private int lastExpanded;
 	private boolean needReplan;
 
 	private int pauseTicks;
@@ -70,6 +71,7 @@ public final class PathFollower {
 	public void start(BlockPos feet) {
 		this.replans = 0;
 		this.failure = null;
+		this.lastExpanded = 0;
 		this.needReplan = false;
 		this.mining = null;
 		this.pillar = null;
@@ -116,6 +118,7 @@ public final class PathFollower {
 				return Result.RUNNING;
 			}
 			PathResult result = this.search.result();
+			this.lastExpanded = result.expandedNodes();
 			if (!result.found()) {
 				this.failure = "no path (" + result.reason() + ")";
 				return Result.FAILED;
@@ -561,6 +564,11 @@ public final class PathFollower {
 
 	public String failure() {
 		return this.failure;
+	}
+
+	/** Node expansions of the most recently completed search. */
+	public int lastExpanded() {
+		return this.lastExpanded;
 	}
 
 	public String detail() {

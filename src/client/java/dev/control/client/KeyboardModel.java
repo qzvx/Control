@@ -102,6 +102,11 @@ public final class KeyboardModel {
 				// Something else cleared the mapping while the bot still holds
 				// it, for example a focus change. Put the held key back.
 				mapping.setDown(true);
+			} else if (!attackOwned && !mapping.isDown()) {
+				// The player was holding attack when the bot asked for it and
+				// has now let go; take over so the task keeps mining.
+				mapping.setDown(true);
+				attackOwned = true;
 			}
 		} else if (attackHeld) {
 			attackHeld = false;
@@ -151,6 +156,11 @@ public final class KeyboardModel {
 			// Something else cleared the mapping while the bot still holds it,
 			// for example a focus change. Put the held key back.
 			mapping.setDown(true);
+		} else if (state.down && !state.owned && !mapping.isDown()) {
+			// The player was holding this key when the bot asked for it and has
+			// now let go; take over so the task keeps moving.
+			mapping.setDown(true);
+			state.owned = true;
 		}
 	}
 
