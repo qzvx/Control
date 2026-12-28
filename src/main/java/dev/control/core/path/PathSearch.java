@@ -24,12 +24,16 @@ public final class PathSearch {
 		}
 	}
 
-	// Cardinal steps only. A diagonal step crosses a block corner, and a
-	// walking player who enters a block near one face cannot reliably cross
-	// the next corner into the diagonal neighbor without clipping a side block.
+	// Cardinal steps cover walking, step-ups, drops, and mining. Diagonal
+	// steps are level walks only: both shared corner columns must be open,
+	// supported, and safe, so a diagonal never clips a wall or cuts across a gap.
 	private static final int[][] DIRS = {
 			{1, 0}, {-1, 0}, {0, 1}, {0, -1}
 	};
+	private static final int[][] DIAGONALS = {
+			{1, 1}, {1, -1}, {-1, 1}, {-1, -1}
+	};
+	private static final double DIAGONAL_COST = Math.sqrt(2.0);
 	private static final double BREAK_PENALTY = 0.18;
 	private static final double PLACE_COST = 2.2;
 
@@ -163,9 +167,31 @@ public final class PathSearch {
 			considerStepUp(p, tx, tz, 1.0);
 			considerFall(p, tx, tz, 1.0);
 		}
+		for (int[] dir : DIAGONALS) {
+			int tx = x + dir[0];
+			int tz = z + dir[1];
+			if (!world.isLoaded(tx, tz) || !world.isLoaded(tx, z) || !world.isLoaded(x, tz)) continue;
+			considerDiagonalWalk(p, tx, y, tz);
+		}
 
 		considerPillarUp(p);
 		considerMineDown(p);
+	}
+
+	/** Level diagonal walk; both shared corner columns must be fully walkable. */
+	private void considerDiagonalWalk(Pos p, int tx, int ty, int tz) {
+		if (!levelOpen(tx, ty, tz) || !standable(tx, ty, tz)) return;
+		int cx = tx;
+		int cz = p.z;
+		if (!levelOpen(cx, ty, cz) || !standable(cx, ty, cz)) return;
+		cx = p.x;
+		cz = tz;
+		if (!levelOpen(cx, ty, cz) || !standable(cx, ty, cz)) return;
+		addEdge(p, tx, ty, tz, MoveType.WALK, List.of(), null, 0, DIAGONAL_COST);
+	}
+
+	private boolean levelOpen(int x, int y, int z) {
+		return world.isPassable(x, y, z) && world.isPassable(x, y + 1, z);
 	}
 
 	/** Same block level; mines blocks in the way when mining is enabled. */

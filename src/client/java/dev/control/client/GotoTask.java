@@ -21,10 +21,9 @@ public final class GotoTask implements BotTask {
 	private static final double FIRST_STAGE = 16.0;
 	private static final double MIN_STAGE = 8.0;
 	private static final double MAX_STAGE = FrontierPath.DEFAULT_ADVANCE;
-	private static final double STAGE_GOAL_RADIUS = 2.0;
+	/** Below the 2-block minimum staging distance, so a fresh stage is never already met. */
+	private static final double STAGE_GOAL_RADIUS = 1.5;
 	private static final int STAGE_MAX_NODES = 16_000;
-	/** Ticks without movement keys before starting the next stage, to stop sliding. */
-	private static final int SETTLE_TICKS = 2;
 
 	private final int x;
 	private final int y;
@@ -35,7 +34,6 @@ public final class GotoTask implements BotTask {
 
 	private PathFollower follower;
 	private int reactionTicks = -1;
-	private int settleTicks;
 	private boolean headingToDestination;
 	private int waypointX;
 	private int waypointZ;
@@ -57,91 +55,90 @@ public final class GotoTask implements BotTask {
 			this.reactionTicks--;
 			return TaskStatus.RUNNING;
 		}
-		if (this.settleTicks > 0) {
-			this.settleTicks--;
-			return TaskStatus.RUNNING;
-		}
 
-		ClientLevel level = ctx.level();
-		LocalPlayer player = ctx.player();
-		BlockPos feet = player.blockPosition();
+		// A finished stage chains straight into the next one inside the same
+		// tick, so held movement keys are never released between stages.
+		for (int attempt = 0; attempt < 3; attempt++) {
+			ClientLevel level = ctx.level();
+			LocalPlayer player = ctx.player();
+			BlockPos feet = player.blockPosition();
 
-		if (this.follower != null) {
-			boolean stale = this.headingToDestination
-					? !chunkLoaded(level, this.x, this.z)
-					: !chunkLoaded(level, this.waypointX, this.waypointZ);
-			if (stale) {
-				this.follower.cancel(ctx);
-				this.follower = null;
-			}
-		}
-
-		if (this.follower == null) {
-			boolean destinationLoaded = chunkLoaded(level, this.x, this.z);
-			double horizontal = Math.hypot(this.x - (feet.getX() + 0.5), this.z - (feet.getZ() + 0.5));
-			ClientPathWorld world = new ClientPathWorld(level, player);
-			Goal goal;
-			if (destinationLoaded && horizontal <= EXACT_RADIUS) {
-				this.headingToDestination = true;
-				goal = Goal.exact(this.x, this.y, this.z);
-			} else {
-				int feetY = feet.getY();
-				FrontierPath.Candidate candidate = (wx, wz, strict) ->
-						loadedForWaypoint(level, wx, wz, strict)
-								&& standableNear(world, wx, wz, feetY);
-				FrontierPath.Point waypoint = FrontierPath.choose(
-						feet.getX(), feet.getZ(), this.x, this.z, candidate, this.stageAdvance);
-				if (waypoint == null && this.stageAdvance < MAX_STAGE) {
-					// A river or ravine may cover the whole short stage. Look
-					// farther ahead for a standable landing point before waiting.
-					waypoint = FrontierPath.choose(
-							feet.getX(), feet.getZ(), this.x, this.z, candidate, MAX_STAGE);
-					if (waypoint != null) {
-						this.stageAdvance = MAX_STAGE;
-					}
+			if (this.follower != null) {
+				boolean stale = this.headingToDestination
+						? !chunkLoaded(level, this.x, this.z)
+						: !chunkLoaded(level, this.waypointX, this.waypointZ);
+				if (stale) {
+					this.follower.cancel(ctx);
+					this.follower = null;
 				}
-				if (waypoint == null) {
-					if (!destinationLoaded) {
-						// The loaded area around the player has no usable point
-						// ahead yet; give the client a few ticks to receive chunks.
-						return TaskStatus.RUNNING;
-					}
+			}
+
+			if (this.follower == null) {
+				boolean destinationLoaded = chunkLoaded(level, this.x, this.z);
+				double horizontal = Math.hypot(this.x - (feet.getX() + 0.5), this.z - (feet.getZ() + 0.5));
+				ClientPathWorld world = new ClientPathWorld(level, player);
+				Goal goal;
+				if (destinationLoaded && horizontal <= EXACT_RADIUS) {
 					this.headingToDestination = true;
 					goal = Goal.exact(this.x, this.y, this.z);
 				} else {
-					this.headingToDestination = false;
-					this.waypointX = waypoint.x();
-					this.waypointZ = waypoint.z();
-					goal = Goal.horizontalWithin(waypoint.x(), waypoint.z(), STAGE_GOAL_RADIUS);
+					int feetY = feet.getY();
+					FrontierPath.Candidate candidate = (wx, wz, strict) ->
+							loadedForWaypoint(level, wx, wz, strict)
+									&& standableNear(world, wx, wz, feetY);
+					FrontierPath.Point waypoint = FrontierPath.choose(
+							feet.getX(), feet.getZ(), this.x, this.z, candidate, this.stageAdvance);
+					if (waypoint == null && this.stageAdvance < MAX_STAGE) {
+						// A river or ravine may cover the whole short stage. Look
+						// farther ahead for a standable landing point before waiting.
+						waypoint = FrontierPath.choose(
+								feet.getX(), feet.getZ(), this.x, this.z, candidate, MAX_STAGE);
+						if (waypoint != null) {
+							this.stageAdvance = MAX_STAGE;
+						}
+					}
+					if (waypoint == null) {
+						if (!destinationLoaded) {
+							// The loaded area around the player has no usable point
+							// ahead yet; give the client a few ticks to receive chunks.
+							return TaskStatus.RUNNING;
+						}
+						this.headingToDestination = true;
+						goal = Goal.exact(this.x, this.y, this.z);
+					} else {
+						this.headingToDestination = false;
+						this.waypointX = waypoint.x();
+						this.waypointZ = waypoint.z();
+						goal = Goal.horizontalWithin(waypoint.x(), waypoint.z(), STAGE_GOAL_RADIUS);
+					}
 				}
+				this.follower = new PathFollower(world, goal,
+						this.headingToDestination ? this.options : this.stageOptions);
+				this.follower.start(feet);
 			}
-			this.follower = new PathFollower(world, goal,
-					this.headingToDestination ? this.options : this.stageOptions);
-			this.follower.start(feet);
-		}
 
-		PathFollower.Result result = this.follower.tick(ctx);
-		if (result == PathFollower.Result.ARRIVED) {
-			if (this.headingToDestination) {
-				return TaskStatus.DONE;
-			}
-			growStage(this.follower.lastExpanded());
-			this.follower = null;
-			this.settleTicks = SETTLE_TICKS;
-			return TaskStatus.RUNNING;
-		}
-		if (result == PathFollower.Result.FAILED) {
-			String why = this.follower.failure();
-			if (!this.headingToDestination && this.stageAdvance > MIN_STAGE) {
-				// The straight staging point may sit on water or a cliff.
-				// Pull the next stage closer and try a reachable spot.
-				this.stageAdvance = Math.max(MIN_STAGE, this.stageAdvance * 0.5);
+			PathFollower.Result result = this.follower.tick(ctx);
+			if (result == PathFollower.Result.ARRIVED) {
+				if (this.headingToDestination) {
+					return TaskStatus.DONE;
+				}
+				growStage(this.follower.lastExpanded());
 				this.follower = null;
-				this.settleTicks = SETTLE_TICKS;
-				return TaskStatus.RUNNING;
+				continue;
 			}
-			this.failure = why;
-			return TaskStatus.FAILED;
+			if (result == PathFollower.Result.FAILED) {
+				String why = this.follower.failure();
+				if (!this.headingToDestination && this.stageAdvance > MIN_STAGE) {
+					// The straight staging point may sit on water or a cliff.
+					// Pull the next stage closer and try a reachable spot.
+					this.stageAdvance = Math.max(MIN_STAGE, this.stageAdvance * 0.5);
+					this.follower = null;
+					continue;
+				}
+				this.failure = why;
+				return TaskStatus.FAILED;
+			}
+			return TaskStatus.RUNNING;
 		}
 		return TaskStatus.RUNNING;
 	}

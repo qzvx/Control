@@ -252,12 +252,33 @@ class PathSearchTest {
 	}
 
 	@Test
-	void staysOnCardinalSteps() {
+	void walksDiagonallyAcrossOpenGround() {
 		GridWorld world = flatWorld();
 		PathResult result = solve(world, 0, 0, 0, Goal.exact(4, 0, 4), PathSearch.Options.defaults());
 		assertTrue(result.found(), result.reason());
-		assertEquals(8, result.moves().size());
-		assertTrue(result.moves().stream().allMatch(m -> !m.isDiagonal()));
+		assertEquals(4, result.moves().size());
+		assertTrue(result.moves().stream().allMatch(m -> m.type() == MoveType.WALK && m.isDiagonal()));
+	}
+
+	@Test
+	void doesNotCutDiagonallyAcrossAMissingCorner() {
+		GridWorld world = flatWorld();
+		// The corner cell beside the diagonal has no floor.
+		world.set(1, -1, 0, AIR);
+		PathResult result = solve(world, 0, 0, 0, Goal.exact(1, 0, 1), PathSearch.Options.defaults());
+		assertTrue(result.found(), result.reason());
+		assertEquals(2, result.moves().size());
+		assertTrue(result.moves().stream().noneMatch(PathMove::isDiagonal));
+	}
+
+	@Test
+	void doesNotCutDiagonallyPastABlockedCorner() {
+		GridWorld world = flatWorld();
+		world.set(1, 0, 0, STONE).set(1, 1, 0, STONE);
+		PathResult result = solve(world, 0, 0, 0, Goal.exact(1, 0, 1), PathSearch.Options.defaults());
+		assertTrue(result.found(), result.reason());
+		assertEquals(2, result.moves().size());
+		assertTrue(result.moves().stream().noneMatch(PathMove::isDiagonal));
 	}
 
 	@Test
@@ -265,7 +286,8 @@ class PathSearchTest {
 		GridWorld world = flatWorld();
 		PathResult result = solve(world, 0, 0, 0, Goal.exact(20, 0, 20), PathSearch.Options.defaults());
 		assertTrue(result.found(), result.reason());
-		assertEquals(40, result.moves().size());
+		assertEquals(20, result.moves().size());
+		assertTrue(result.moves().stream().allMatch(m -> m.type() == MoveType.WALK && m.isDiagonal()));
 		assertTrue(result.expandedNodes() < 200, "expanded " + result.expandedNodes());
 	}
 }

@@ -9,24 +9,45 @@ import dev.control.core.path.PathResult;
 import dev.control.core.path.PathSearch;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.SplittableRandom;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 
 /**
  * Follows a planned list of block moves on the client. The search itself is
- * incremental (a bounded number of node expansions per tick). Movement keeps
- * the forward key only while the camera is roughly aligned with the next
- * waypoint, so every turn happens through the ordinary mouse path before the
- * player walks in the new direction.
+ * incremental (a bounded number of node expansions per tick). Movement is
+ * continuous: the forward key stays down while the route has a clear step
+ * ahead, strafing fills in during turns, and the camera leads a look-ahead
+ * point along the remaining path. Step-ups become running jumps and drops are
+ * taken with the forward key held, the way a player crosses ordinary terrain.
  */
 public final class PathFollower {
 	public enum Result { RUNNING, ARRIVED, FAILED }
 
 	private static final int EXPANSIONS_PER_TICK = 350;
-	private static final int MAX_REPLANS = 12;
-	private static final float ALIGN_DEGREES = 28.0f;
-	private static final float SPRINT_ALIGN_DEGREES = 4.5f;
+	private static final int MAX_REPLANS = 16;
+	private static final int MAX_MOVE_TICKS = 200;
+	private static final int MAX_STUCK_TICKS = 14;
+
+	/** How far ahead along the path the keys and the camera look. */
+	private static final double STEER_LOOKAHEAD = 2.2;
+	private static final double YAW_LOOKAHEAD = 2.6;
+	private static final double PITCH_LOOKAHEAD = 4.2;
+	/** Height above the path surface the camera rests on when looking down the route. */
+	private static final double PITCH_LIFT = 0.55;
+
+	/** Distance to a step-up target at which a running jump starts. */
+	private static final double JUMP_DISTANCE = 1.38;
+	/** Distance at which a stop against a step still triggers a jump. */
+	private static final double JUMP_RECOVER_DISTANCE = 1.08;
+
+	/** Samples along a proposed movement direction, as fractions of its lead distance. */
+	private static final double[] DIRECTION_SAMPLES = {0.4, 0.72, 1.0};
+	/** Yaw offset from the camera for each key combination: W, W+A, W+D, A, D. */
+	private static final double[] KEY_OFFSETS = {0.0, -45.0, 45.0, -90.0, 90.0};
+	private static final double YAW_SWAY_LIMIT = 1.4;
+	private static final double PITCH_SWAY_LIMIT = 3.5;
 
 	private final ClientPathWorld world;
 	private final Goal goal;
@@ -41,26 +62,35 @@ public final class PathFollower {
 	private int lastExpanded;
 	private boolean needReplan;
 
-	private int pauseTicks;
 	private int afterBreakPause;
 	private int moveTicks;
 	private int stuckTicks;
-	private BlockPos stuckReference;
+	private double anchorX = Double.NaN;
+	private double anchorZ;
 	private int breakMoveIndex = -1;
 	private final List<BlockTarget> pendingBreaks = new ArrayList<>();
 	private MiningAction mining;
 	private PillarHelper pillar;
 
-	private int lookStart = -1;
-	private int lookEnd = -1;
-	private double lookDirX;
-	private double lookDirZ;
-	private double lookAhead;
-	private float lookYawOffset;
-	private float lookPitch;
-	private float moveYaw;
-	private boolean sprintPlanned;
-	private int straightRun;
+	/** Look-ahead points on the remaining route, refreshed every walking tick. */
+	private double steerX;
+	private double steerZ;
+	private double yawX;
+	private double yawZ;
+	private double yawDirX;
+	private double yawDirZ;
+	private double pitchX;
+	private double pitchY;
+	private double pitchZ;
+	private float lastAimYaw;
+
+	/** Slow camera sway and small pitch glances so the head is never frozen. */
+	private double yawSway;
+	private double pitchSway;
+	private double glanceOffset;
+	private double glanceTarget;
+	private int glanceTicks;
+	private int glanceCooldown;
 
 	public PathFollower(ClientPathWorld world, Goal goal, PathSearch.Options options) {
 		this.world = world;
@@ -82,20 +112,24 @@ public final class PathFollower {
 		this.search = new PathSearch(this.world, feet.getX(), feet.getY(), feet.getZ(), this.goal, this.options);
 		this.path = List.of();
 		this.index = 0;
-		this.pauseTicks = 0;
 		this.afterBreakPause = 0;
 		this.moveTicks = 0;
-		this.stuckTicks = 0;
-		this.stuckReference = null;
 		this.breakMoveIndex = -1;
 		this.pendingBreaks.clear();
-		resetLook();
 		this.pillar = null;
+		this.anchorX = Double.NaN;
+		this.anchorZ = 0.0;
+		this.stuckTicks = 0;
 	}
 
-	private void resetLook() {
-		this.lookStart = -1;
-		this.lookEnd = -1;
+	private void resetMoveTracking() {
+		this.anchorX = Double.NaN;
+		this.anchorZ = 0.0;
+		this.stuckTicks = 0;
+		this.moveTicks = 0;
+		this.breakMoveIndex = -1;
+		this.pendingBreaks.clear();
+		this.afterBreakPause = 0;
 	}
 
 	public Result tick(TaskContext ctx) {
@@ -106,10 +140,6 @@ public final class PathFollower {
 			}
 			beginSearch(player.blockPosition());
 			this.needReplan = false;
-		}
-		if (this.pauseTicks > 0) {
-			this.pauseTicks--;
-			return Result.RUNNING;
 		}
 
 		if (!this.search.isDone()) {
@@ -125,46 +155,38 @@ public final class PathFollower {
 			}
 			this.path = result.moves();
 			this.index = 0;
-			this.moveTicks = 0;
-			this.stuckTicks = 0;
-			this.stuckReference = null;
-			this.breakMoveIndex = -1;
-			this.pendingBreaks.clear();
-			this.afterBreakPause = 0;
-			resetLook();
-			this.mining = null;
+			resetMoveTracking();
 			this.pillar = null;
 			if (this.path.isEmpty()) {
 				return Result.ARRIVED;
 			}
 		}
 
-		for (int guard = 0; guard < 4; guard++) {
+		for (int guard = 0; guard < 8; guard++) {
 			if (this.index >= this.path.size()) {
 				return Result.ARRIVED;
 			}
 			PathMove move = this.path.get(this.index);
 			BlockPos feet = player.blockPosition();
-			boolean atDestination = feet.getX() == move.toX() && feet.getY() == move.toY() && feet.getZ() == move.toZ();
-			if (atDestination && player.onGround()) {
+			if (player.onGround() && !atDestination(feet, move)) {
+				int ahead = catchUpIndex(feet);
+				if (ahead > this.index) {
+					this.index = ahead;
+					resetMoveTracking();
+					move = this.path.get(this.index);
+				}
+			}
+			if (atDestination(feet, move) && player.onGround()) {
 				Result advanced = advance(ctx);
 				if (advanced == Result.ARRIVED) {
 					return Result.ARRIVED;
-				}
-				if (this.pauseTicks > 0) {
-					return Result.RUNNING;
 				}
 				continue;
 			}
 
 			boolean atOrigin = feet.getX() == move.fromX() && feet.getY() == move.fromY() && feet.getZ() == move.fromZ();
-			if (!atOrigin) {
-				boolean falling = !player.onGround()
-						&& (move.type() == MoveType.DESCEND || move.type() == MoveType.MINE_DOWN);
-				boolean pillaring = move.type() == MoveType.PILLAR_UP && this.pillar != null;
-				if (!falling && !pillaring) {
-					return requestReplan(ctx, "off path at " + format(feet));
-				}
+			if (!atOrigin && !offPathAllowed(player, move, feet)) {
+				return requestReplan(ctx, "off path at " + format(feet));
 			}
 
 			if (this.breakMoveIndex != this.index) {
@@ -215,9 +237,6 @@ public final class PathFollower {
 				if (advanced == Result.ARRIVED) {
 					return Result.ARRIVED;
 				}
-				if (this.pauseTicks > 0) {
-					return Result.RUNNING;
-				}
 				continue;
 			}
 
@@ -253,153 +272,418 @@ public final class PathFollower {
 		if (!this.pendingBreaks.isEmpty()) {
 			this.pendingBreaks.remove(0);
 		}
+		resetMoveTracking();
 		this.afterBreakPause = ctx.timing.breakPauseTicks();
-		this.moveTicks = 0;
-		this.stuckTicks = 0;
-		this.stuckReference = null;
 		return null;
 	}
 
+	/**
+	 * Steers the player toward a look-ahead point on the route. The camera
+	 * aims along the route with a small low-frequency sway, and the keys pick
+	 * the WASD combination whose world direction is closest to the route while
+	 * the next fraction of a second stays inside the planned path columns.
+	 */
 	private Result walk(TaskContext ctx, PathMove move, LocalPlayer player) {
 		this.moveTicks++;
-		if (this.moveTicks > 500) {
+		if (this.moveTicks > MAX_MOVE_TICKS) {
 			return requestReplan(ctx, "move timed out");
 		}
-		if (this.lookStart < 0 || this.index < this.lookStart || this.index > this.lookEnd) {
-			beginLegLook(ctx, move);
-		}
+		traceRope(player);
 
-		double dx = move.toX() + 0.5 - player.getX();
-		double dz = move.toZ() + 0.5 - player.getZ();
-		double horizontal = Math.hypot(dx, dz);
-		double lookTargetX = move.toX() + 0.5 + this.lookDirX * this.lookAhead;
-		double lookTargetZ = move.toZ() + 0.5 + this.lookDirZ * this.lookAhead;
-		double aimDx = lookTargetX - player.getX();
-		double aimDz = lookTargetZ - player.getZ();
-		float baseYaw = Math.hypot(aimDx, aimDz) > 0.05 ? LookMath.yaw(aimDx, 0.0, aimDz) : this.moveYaw;
-		float desiredYaw = baseYaw + this.lookYawOffset;
-		if (move.type() != MoveType.MINE_DOWN) {
-			ctx.aim.request(desiredYaw, this.lookPitch);
+		double px = player.getX();
+		double pz = player.getZ();
+		double steerDx = this.steerX - px;
+		double steerDz = this.steerZ - pz;
+		float travelYaw;
+		if (Math.hypot(steerDx, steerDz) > 0.12) {
+			travelYaw = LookMath.yaw(steerDx, 0.0, steerDz);
+		} else if (this.yawDirX != 0.0 || this.yawDirZ != 0.0) {
+			travelYaw = LookMath.yaw(this.yawDirX, 0.0, this.yawDirZ);
+		} else {
+			travelYaw = this.lastAimYaw;
 		}
-		float yawError = Math.abs(LookMath.delta(player.getYRot(), desiredYaw));
-		boolean aligned = yawError <= ALIGN_DEGREES;
+		this.lastAimYaw = travelYaw;
+
+		updateSway(ctx);
+		boolean drives = move.type() == MoveType.WALK || move.type() == MoveType.MINE
+				|| move.type() == MoveType.ASCEND || move.type() == MoveType.DESCEND;
+		if (drives) {
+			double yawDx = this.yawX - player.getX();
+			double yawDz = this.yawZ - player.getZ();
+			float aimBase = Math.hypot(yawDx, yawDz) > 0.12
+					? LookMath.yaw(yawDx, 0.0, yawDz)
+					: travelYaw;
+			float aimYaw = aimBase + (float) this.yawSway;
+			float aimPitch = (float) Math.max(-20.0, Math.min(65.0, terrainPitch(player)
+					+ this.pitchSway + this.glanceOffset));
+			ctx.aim.request(aimYaw, aimPitch);
+		}
 
 		boolean forward = false;
 		boolean backward = false;
+		boolean left = false;
+		boolean right = false;
 		boolean jump = false;
 		boolean sprint = false;
-		switch (move.type()) {
-			case WALK, MINE -> {
-				forward = aligned;
-				if (this.index == this.path.size() - 1 && horizontal < 0.32) {
-					forward = false;
+		double inputDirX = 0.0;
+		double inputDirZ = 0.0;
+		if (drives) {
+			int choice = chooseKeys(player, travelYaw);
+			switch (choice) {
+				case 0 -> forward = true;
+				case 1 -> {
+					forward = true;
+					left = true;
 				}
-				sprint = forward && this.sprintPlanned && this.straightRun >= 3
-						&& this.index < this.lookEnd && !move.needsBreaks()
-						&& yawError < SPRINT_ALIGN_DEGREES && ctx.aim.isQuiet() && ctx.aim.quietTicks() >= 2;
-			}
-			case ASCEND -> {
-				forward = aligned;
-				jump = aligned && player.onGround() && horizontal <= 1.28;
-			}
-			case DESCEND -> {
-				if (player.onGround()) {
-					forward = aligned && horizontal > 0.12;
-				} else {
-					double vx = player.getDeltaMovement().x;
-					double vz = player.getDeltaMovement().z;
-					double inv = horizontal > 1.0e-4 ? 1.0 / horizontal : 0.0;
-					double toward = (vx * dx + vz * dz) * inv;
-					if (horizontal > 0.55) {
-						forward = aligned;
-					} else if (toward > 0.025) {
-						backward = aligned;
-					} else if (toward < -0.025 && horizontal > 0.15) {
-						forward = aligned;
-					}
+				case 2 -> {
+					forward = true;
+					right = true;
+				}
+				case 3 -> left = true;
+				case 4 -> right = true;
+				default -> {
 				}
 			}
-			case MINE_DOWN, PILLAR_UP -> {
-				// No movement keys while dropping down a shaft or pillaring.
+			if (choice >= 0) {
+				double[] input = keyDirection(player.getYRot(), choice);
+				inputDirX = input[0];
+				inputDirZ = input[1];
 			}
+			if (move.type() == MoveType.ASCEND && player.onGround()) {
+				double tx = move.toX() + 0.5 - px;
+				double tz = move.toZ() + 0.5 - pz;
+				double horizontal = Math.hypot(tx, tz);
+				double inv = horizontal > 1.0e-6 ? 1.0 / horizontal : 0.0;
+				double towardSpeed = (player.getDeltaMovement().x * tx + player.getDeltaMovement().z * tz) * inv;
+				double inputToward = (inputDirX * tx + inputDirZ * tz) * inv;
+				jump = horizontal <= JUMP_DISTANCE
+						&& (towardSpeed > 0.08 || (horizontal <= JUMP_RECOVER_DISTANCE && inputToward > 0.5));
+			}
+			sprint = forward && hasRunway();
 		}
 		ctx.keys.forward(forward);
 		ctx.keys.backward(backward);
+		ctx.keys.left(left);
+		ctx.keys.right(right);
 		ctx.keys.jump(jump);
 		ctx.keys.sprint(sprint);
 
-		BlockPos feet = player.blockPosition();
-		if (this.stuckReference == null || !this.stuckReference.equals(feet)) {
-			this.stuckReference = feet;
-			this.stuckTicks = 0;
-		} else {
-			this.stuckTicks++;
-		}
-		if (player.onGround() && forward && this.stuckTicks > 30) {
-			return requestReplan(ctx, "stuck near " + format(feet));
+		if (drives && stuck(player, forward || left || right)) {
+			return requestReplan(ctx, "stuck at " + format(player.blockPosition()));
 		}
 		return Result.RUNNING;
 	}
 
 	/**
-	 * Starts aiming for one leg of the path. Consecutive moves that share a
-	 * type, a level and a horizontal direction are one leg, so the sampled
-	 * pitch and any sway offset stay fixed until the path really turns or
-	 * changes movement type. Each move aims a little ahead of its destination
-	 * along the leg direction, which keeps the line steady and still corrects
-	 * drift back toward the block centers.
+	 * Walks the remaining path from the player's current position and records
+	 * the steering point, the camera point, and the ground point used for
+	 * pitch. Past the end of the path each point extends along the last
+	 * segment so the bearing stays stable on the final approach.
 	 */
-	private void beginLegLook(TaskContext ctx, PathMove move) {
-		this.lookStart = this.index;
-		int end = this.index;
-		boolean straight = move.type() == MoveType.WALK
-				&& !move.needsBreaks() && move.toY() == move.fromY();
-		if (straight) {
-			int dx = move.toX() - move.fromX();
-			int dz = move.toZ() - move.fromZ();
-			for (int i = this.index + 1; i < this.path.size(); i++) {
-				PathMove previous = this.path.get(i - 1);
-				PathMove next = this.path.get(i);
-				if (next.type() != MoveType.WALK || next.needsBreaks() || next.toY() != next.fromY()) {
-					break;
+	private void traceRope(LocalPlayer player) {
+		double rx = player.getX();
+		double ry = player.getY();
+		double rz = player.getZ();
+		double dirX = 0.0;
+		double dirZ = 0.0;
+		double steerRemain = STEER_LOOKAHEAD;
+		double yawRemain = YAW_LOOKAHEAD;
+		double pitchRemain = PITCH_LOOKAHEAD;
+		boolean haveSteer = false;
+		boolean haveYaw = false;
+		boolean havePitch = false;
+		int end = Math.min(this.path.size(), this.index + 12);
+		for (int i = this.index; i < end; i++) {
+			PathMove move = this.path.get(i);
+			if (move.toX() == move.fromX() && move.toZ() == move.fromZ()) {
+				ry = move.toY();
+				continue;
+			}
+			double nx = move.toX() + 0.5;
+			double ny = move.toY();
+			double nz = move.toZ() + 0.5;
+			double dx = nx - rx;
+			double dz = nz - rz;
+			double length = Math.hypot(dx, dz);
+			if (length < 1.0e-6) {
+				ry = ny;
+				continue;
+			}
+			dirX = dx / length;
+			dirZ = dz / length;
+			if (!haveSteer) {
+				if (steerRemain <= length) {
+					double t = steerRemain / length;
+					this.steerX = rx + dx * t;
+					this.steerZ = rz + dz * t;
+					haveSteer = true;
+				} else {
+					steerRemain -= length;
 				}
-				if (next.fromX() != previous.toX() || next.fromZ() != previous.toZ()) {
-					break;
+			}
+			if (!haveYaw) {
+				if (yawRemain <= length) {
+					double t = yawRemain / length;
+					this.yawX = rx + dx * t;
+					this.yawZ = rz + dz * t;
+					this.yawDirX = dirX;
+					this.yawDirZ = dirZ;
+					haveYaw = true;
+				} else {
+					yawRemain -= length;
 				}
-				if (next.toX() - next.fromX() != dx || next.toZ() - next.fromZ() != dz) {
-					break;
+			}
+			if (!havePitch) {
+				if (pitchRemain <= length) {
+					double t = pitchRemain / length;
+					this.pitchX = rx + dx * t;
+					this.pitchY = ry + (ny - ry) * t;
+					this.pitchZ = rz + dz * t;
+					havePitch = true;
+				} else {
+					pitchRemain -= length;
 				}
-				end = i;
+			}
+			rx = nx;
+			ry = ny;
+			rz = nz;
+			if (haveSteer && haveYaw && havePitch) {
+				break;
 			}
 		}
-		this.lookEnd = end;
-		double dirX = move.toX() - move.fromX();
-		double dirZ = move.toZ() - move.fromZ();
-		double length = Math.hypot(dirX, dirZ);
-		if (length > 1.0e-6) {
-			dirX /= length;
-			dirZ /= length;
+		if (dirX == 0.0 && dirZ == 0.0) {
+			PathMove move = this.path.get(this.index);
+			this.steerX = move.toX() + 0.5;
+			this.steerZ = move.toZ() + 0.5;
+			this.yawX = this.steerX;
+			this.yawZ = this.steerZ;
+			this.yawDirX = 0.0;
+			this.yawDirZ = 0.0;
+			this.pitchX = this.steerX;
+			this.pitchY = move.toY();
+			this.pitchZ = this.steerZ;
+			return;
 		}
-		this.lookDirX = dirX;
-		this.lookDirZ = dirZ;
-		this.lookAhead = switch (move.type()) {
-			case WALK -> 1.6;
-			case MINE -> 1.2;
-			case ASCEND -> 0.6;
-			default -> 0.0;
-		};
-		this.moveYaw = LookMath.yaw(move.toX() - move.fromX(), 0.0, move.toZ() - move.fromZ());
-		// A straight leg keeps its exact direction so the head does not sway
-		// while the body covers several blocks. Short turning or vertical moves
-		// carry a small sampled offset without accumulating lateral drift.
-		this.lookYawOffset = straight ? 0.0f : (float) ctx.timing.range(-0.8, 0.8);
-		this.lookPitch = (float) switch (move.type()) {
-			case DESCEND -> ctx.timing.range(12.0, 26.0);
-			case ASCEND -> ctx.timing.range(2.0, 9.0);
-			default -> ctx.timing.range(5.0, 13.0);
-		};
-		this.straightRun = straight ? end - this.index + 1 : 0;
-		this.sprintPlanned = this.straightRun >= 3 && ctx.timing.chance(0.7);
+		if (!haveSteer) {
+			this.steerX = rx + dirX * steerRemain;
+			this.steerZ = rz + dirZ * steerRemain;
+		}
+		if (!haveYaw) {
+			this.yawX = rx + dirX * yawRemain;
+			this.yawZ = rz + dirZ * yawRemain;
+			this.yawDirX = dirX;
+			this.yawDirZ = dirZ;
+		}
+		if (!havePitch) {
+			this.pitchX = rx + dirX * pitchRemain;
+			this.pitchY = ry;
+			this.pitchZ = rz + dirZ * pitchRemain;
+		}
+	}
+
+	/** Picks the key combination closest to the route that stays on planned columns. */
+	private int chooseKeys(LocalPlayer player, float travelYaw) {
+		float yaw = player.getYRot();
+		float error = LookMath.delta(yaw, travelYaw);
+		double speed = Math.hypot(player.getDeltaMovement().x, player.getDeltaMovement().z);
+		double lead = Math.max(0.65, Math.min(1.0, 0.45 + speed * 1.4));
+		int best = -1;
+		double bestScore = Double.MAX_VALUE;
+		for (int candidate = 0; candidate < KEY_OFFSETS.length; candidate++) {
+			double diff = Math.abs(LookMath.wrapDegrees((float) (error - KEY_OFFSETS[candidate])));
+			if (diff > 100.0) {
+				continue;
+			}
+			double score = diff + (candidate == 0 ? -0.01 : 0.0);
+			if (score >= bestScore) {
+				continue;
+			}
+			double[] dir = keyDirection(yaw, candidate);
+			if (!directionClear(player, dir[0], dir[1], lead)) {
+				continue;
+			}
+			bestScore = score;
+			best = candidate;
+		}
+		return best;
+	}
+
+	/** World-space unit heading of a key combination at the given camera yaw. */
+	private static double[] keyDirection(float yaw, int candidate) {
+		double radians = Math.toRadians(yaw + KEY_OFFSETS[candidate]);
+		return new double[] {-Math.sin(radians), Math.cos(radians)};
+	}
+
+	private boolean directionClear(LocalPlayer player, double ux, double uz, double lead) {
+		double px = player.getX();
+		double pz = player.getZ();
+		for (double fraction : DIRECTION_SAMPLES) {
+			double distance = lead * fraction;
+			int cx = (int) Math.floor(px + ux * distance);
+			int cz = (int) Math.floor(pz + uz * distance);
+			if (!columnAllowed(cx, cz, player)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private boolean columnAllowed(int cx, int cz, LocalPlayer player) {
+		if (cx == (int) Math.floor(player.getX()) && cz == (int) Math.floor(player.getZ())) {
+			return true;
+		}
+		int end = Math.min(this.path.size(), this.index + 4);
+		for (int i = this.index; i < end; i++) {
+			PathMove move = this.path.get(i);
+			if (move.toX() == cx && move.toZ() == cz) {
+				return true;
+			}
+			if (move.fromX() == cx && move.fromZ() == cz) {
+				return true;
+			}
+			if (move.isDiagonal()) {
+				if (move.toX() == cx && move.fromZ() == cz) {
+					return true;
+				}
+				if (move.fromX() == cx && move.toZ() == cz) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private float terrainPitch(LocalPlayer player) {
+		double dx = this.pitchX - player.getX();
+		double dz = this.pitchZ - player.getZ();
+		double dy = this.pitchY + PITCH_LIFT - player.getEyeY();
+		if (Math.hypot(dx, dz) < 0.25) {
+			return 15.0f;
+		}
+		return LookMath.pitch(dx, dy, dz);
+	}
+
+	private void updateSway(TaskContext ctx) {
+		SplittableRandom random = ctx.timing.random();
+		this.yawSway = clamp(this.yawSway * 0.95 + (random.nextDouble() - 0.5) * 0.34,
+				-YAW_SWAY_LIMIT, YAW_SWAY_LIMIT);
+		this.pitchSway = clamp(this.pitchSway * 0.94 + (random.nextDouble() - 0.5) * 0.55,
+				-PITCH_SWAY_LIMIT, PITCH_SWAY_LIMIT);
+		if (this.glanceTicks > 0) {
+			this.glanceTicks--;
+			if (this.glanceTicks == 0) {
+				this.glanceTarget = 0.0;
+			}
+		} else if (this.glanceCooldown > 0) {
+			this.glanceCooldown--;
+		} else {
+			this.glanceCooldown = ctx.timing.range(30, 110);
+			this.glanceTarget = (random.nextBoolean() ? 1.0 : -1.0) * ctx.timing.range(2.5, 7.0);
+			this.glanceTicks = ctx.timing.range(6, 16);
+		}
+		this.glanceOffset += (this.glanceTarget - this.glanceOffset) * 0.18;
+	}
+
+	private boolean stuck(LocalPlayer player, boolean driving) {
+		if (!driving || !player.onGround()) {
+			this.anchorX = Double.NaN;
+			this.stuckTicks = 0;
+			return false;
+		}
+		if (Double.isNaN(this.anchorX)) {
+			this.anchorX = player.getX();
+			this.anchorZ = player.getZ();
+			this.stuckTicks = 0;
+			return false;
+		}
+		double dx = player.getX() - this.anchorX;
+		double dz = player.getZ() - this.anchorZ;
+		if (dx * dx + dz * dz > 0.08 * 0.08) {
+			this.anchorX = player.getX();
+			this.anchorZ = player.getZ();
+			this.stuckTicks = 0;
+			return false;
+		}
+		this.stuckTicks++;
+		return this.stuckTicks > MAX_STUCK_TICKS;
+	}
+
+	/** Sprint on stretches with a few clear moves ahead; walk into tight spots. */
+	private boolean hasRunway() {
+		int horizontal = 0;
+		int end = Math.min(this.path.size(), this.index + 5);
+		for (int i = this.index; i < end; i++) {
+			PathMove move = this.path.get(i);
+			if (move.type() == MoveType.PILLAR_UP || move.type() == MoveType.MINE_DOWN || move.needsBreaks()) {
+				break;
+			}
+			horizontal++;
+		}
+		return horizontal >= 3;
+	}
+
+	private static boolean atDestination(BlockPos feet, PathMove move) {
+		return feet.getX() == move.toX() && feet.getY() == move.toY() && feet.getZ() == move.toZ();
+	}
+
+	/** Returns a later waypoint index already reached, for example by landing past a step. */
+	private int catchUpIndex(BlockPos feet) {
+		int limit = Math.min(this.path.size() - 1, this.index + 5);
+		for (int ahead = limit; ahead > this.index; ahead--) {
+			PathMove later = this.path.get(ahead);
+			if (later.toX() != feet.getX() || later.toY() != feet.getY() || later.toZ() != feet.getZ()) {
+				continue;
+			}
+			boolean skippable = true;
+			for (int k = this.index; k < ahead; k++) {
+				PathMove skipped = this.path.get(k);
+				if (skipped.needsBreaks() || skipped.type() == MoveType.PILLAR_UP
+						|| skipped.type() == MoveType.MINE_DOWN) {
+					skippable = false;
+					break;
+				}
+			}
+			if (skippable) {
+				return ahead;
+			}
+		}
+		return this.index;
+	}
+
+	/**
+	 * True while the player's current cell is still a reasonable place to
+	 * steer from for this move: mid-jump over a step, mid-fall down a drop,
+	 * pillaring, or a same-level slide onto a standable neighbor beside the
+	 * planned line.
+	 */
+	private boolean offPathAllowed(LocalPlayer player, PathMove move, BlockPos feet) {
+		if (!player.onGround()) {
+			return switch (move.type()) {
+				case ASCEND, DESCEND, MINE_DOWN -> true;
+				case PILLAR_UP -> this.pillar != null
+						|| (feet.getX() == move.fromX() && feet.getZ() == move.fromZ());
+				default -> false;
+			};
+		}
+		if (move.type() == MoveType.PILLAR_UP && this.pillar != null) {
+			return true;
+		}
+		if (feet.getY() != move.fromY()) {
+			return false;
+		}
+		if (!this.world.isSupport(feet.getX(), feet.getY() - 1, feet.getZ())
+				|| this.world.isDangerous(feet.getX(), feet.getY() - 1, feet.getZ())
+				|| !this.world.isPassable(feet.getX(), feet.getY(), feet.getZ())
+				|| !this.world.isPassable(feet.getX(), feet.getY() + 1, feet.getZ())) {
+			return false;
+		}
+		double dx = move.toX() - move.fromX();
+		double dz = move.toZ() - move.fromZ();
+		double px = player.getX() - (move.fromX() + 0.5);
+		double pz = player.getZ() - (move.fromZ() + 0.5);
+		double lengthSq = dx * dx + dz * dz;
+		double t = lengthSq < 1.0e-9 ? 0.0 : Math.max(0.0, Math.min(1.0, (px * dx + pz * dz) / lengthSq));
+		return Math.hypot(px - dx * t, pz - dz * t) <= 1.2;
 	}
 
 	private Result advance(TaskContext ctx) {
@@ -409,17 +693,8 @@ public final class PathFollower {
 		}
 		this.pillar = null;
 		this.index++;
-		this.moveTicks = 0;
-		this.stuckTicks = 0;
-		this.stuckReference = null;
-		this.breakMoveIndex = -1;
-		this.pendingBreaks.clear();
-		this.afterBreakPause = 0;
-		if (this.index >= this.path.size()) {
-			return Result.ARRIVED;
-		}
-		this.pauseTicks = ctx.timing.chance(0.35) ? ctx.timing.segmentPauseTicks() : 0;
-		return Result.RUNNING;
+		resetMoveTracking();
+		return this.index >= this.path.size() ? Result.ARRIVED : Result.RUNNING;
 	}
 
 	private Result requestReplan(TaskContext ctx, String why) {
@@ -429,12 +704,9 @@ public final class PathFollower {
 		}
 		this.pillar = null;
 		this.pendingBreaks.clear();
-		this.breakMoveIndex = -1;
-		this.afterBreakPause = 0;
-		this.pauseTicks = 0;
 		this.path = List.of();
 		this.index = 0;
-		resetLook();
+		resetMoveTracking();
 		this.replanReason = why;
 		this.replans++;
 		if (this.replans > MAX_REPLANS) {
@@ -539,6 +811,10 @@ public final class PathFollower {
 	private boolean cornerOpen(PathMove move, int x, int y, int z) {
 		return open(move, x, y, z) && open(move, x, y + 1, z)
 				&& this.world.isSupport(x, y - 1, z) && !this.world.isDangerous(x, y - 1, z);
+	}
+
+	private static double clamp(double value, double min, double max) {
+		return Math.max(min, Math.min(max, value));
 	}
 
 	private static BlockPos pos(BlockTarget target) {

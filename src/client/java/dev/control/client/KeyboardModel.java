@@ -36,11 +36,15 @@ public final class KeyboardModel {
 
 	private final KeyState forward = new KeyState();
 	private final KeyState backward = new KeyState();
+	private final KeyState left = new KeyState();
+	private final KeyState right = new KeyState();
 	private final KeyState jump = new KeyState();
 	private final KeyState sprint = new KeyState();
 
 	private boolean wantForward;
 	private boolean wantBackward;
+	private boolean wantLeft;
+	private boolean wantRight;
 	private boolean wantJump;
 	private boolean wantSprint;
 	private boolean wantAttack;
@@ -50,6 +54,8 @@ public final class KeyboardModel {
 	public void beginTick() {
 		wantForward = false;
 		wantBackward = false;
+		wantLeft = false;
+		wantRight = false;
 		wantJump = false;
 		wantSprint = false;
 		wantAttack = false;
@@ -72,6 +78,14 @@ public final class KeyboardModel {
 		wantBackward = want;
 	}
 
+	public void left(boolean want) {
+		wantLeft = want;
+	}
+
+	public void right(boolean want) {
+		wantRight = want;
+	}
+
 	public void jump(boolean want) {
 		wantJump = want;
 	}
@@ -83,6 +97,8 @@ public final class KeyboardModel {
 	public void endTick(Minecraft mc, HumanTiming timing) {
 		apply(mc.options.keyUp, forward, wantForward, timing);
 		apply(mc.options.keyDown, backward, wantBackward, timing);
+		apply(mc.options.keyLeft, left, wantLeft, timing);
+		apply(mc.options.keyRight, right, wantRight, timing);
 		apply(mc.options.keyJump, jump, wantJump, timing);
 		apply(mc.options.keySprint, sprint, wantSprint, timing);
 		applyAttack(mc.options.keyAttack);
@@ -174,7 +190,8 @@ public final class KeyboardModel {
 
 	/** True while any movement key is still held or waiting for its release gap. */
 	public boolean isBusy() {
-		return isBusy(forward) || isBusy(backward) || isBusy(jump) || isBusy(sprint);
+		return isBusy(forward) || isBusy(backward) || isBusy(left) || isBusy(right)
+				|| isBusy(jump) || isBusy(sprint);
 	}
 
 	private static boolean isBusy(KeyState state) {
@@ -184,6 +201,8 @@ public final class KeyboardModel {
 	public void releaseAll(Minecraft mc) {
 		forward.reset(mc.options.keyUp);
 		backward.reset(mc.options.keyDown);
+		left.reset(mc.options.keyLeft);
+		right.reset(mc.options.keyRight);
 		jump.reset(mc.options.keyJump);
 		sprint.reset(mc.options.keySprint);
 		if (attackOwned) {
@@ -193,6 +212,8 @@ public final class KeyboardModel {
 		attackOwned = false;
 		wantForward = false;
 		wantBackward = false;
+		wantLeft = false;
+		wantRight = false;
 		wantJump = false;
 		wantSprint = false;
 		wantAttack = false;
