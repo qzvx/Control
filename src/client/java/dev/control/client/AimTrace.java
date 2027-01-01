@@ -30,7 +30,7 @@ public final class AimTrace {
 			+ "req_yaw,req_pitch,backend,mdx,mdy,quiet,steer_yaw,steer_pitch,steer_hold,commit,"
 			+ "des_yaw,des_pitch,err,aim_x,aim_z,look,prog,idx,move,from,to,"
 			+ "drift,fix,glance,glancing,allow_glance,complex,turn_soon,focus,"
-			+ "x,y,z,og,col,speed,key_down,key_want,ev";
+			+ "x,y,z,og,col,speed,key_down,key_want,step_w,hold_w,ev";
 	private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
 
 	private final Path dir;
@@ -84,6 +84,8 @@ public final class AimTrace {
 	private boolean focus;
 	private String keyDown = "";
 	private String keyWant = "";
+	private double stepWeight = Double.NaN;
+	private double holdWeight = Double.NaN;
 
 	public AimTrace(Path dir) {
 		this.dir = dir;
@@ -247,6 +249,8 @@ public final class AimTrace {
 		this.focus = false;
 		this.keyDown = "";
 		this.keyWant = "";
+		this.stepWeight = Double.NaN;
+		this.holdWeight = Double.NaN;
 		this.events.setLength(0);
 		this.notes.setLength(0);
 		if (this.pending.length() > 0) {
@@ -311,6 +315,8 @@ public final class AimTrace {
 		sb.append(collision ? 1 : 0).append(',');
 		num(sb, speed, 2).append(',');
 		sb.append(this.keyDown).append(',').append(this.keyWant).append(',');
+		num(sb, this.stepWeight, 2).append(',');
+		num(sb, this.holdWeight, 2).append(',');
 		sb.append(this.events);
 		try {
 			this.writer.write(sb.toString());
@@ -419,6 +425,15 @@ public final class AimTrace {
 		this.glancing = glancingNow;
 		this.allowGlance = glanceAllowed;
 		this.focus = focusBlend;
+	}
+
+	/** Steering weights toward the next step axis and toward a just-finished step axis. */
+	public void blend(double step, double hold) {
+		if (this.writer == null) {
+			return;
+		}
+		this.stepWeight = step;
+		this.holdWeight = hold;
 	}
 
 	public void keys(String down, String want) {

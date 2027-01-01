@@ -58,7 +58,7 @@ Each replay gets a directory with `ticks.jsonl` (one row per tick: position, yaw
 
 ## Aim trace
 
-While a task runs the mod writes one CSV row per client tick to `control-traces/aim-<timestamp>.csv` in the game directory (next to `mods` and `logs`). Each row records the camera yaw and pitch before and after the tick's mouse step, the route target (`des_yaw`, `aim_x`, `aim_z`, `progress`, current move), the committed steering target and why it changed (`commit`), the gaze offsets (`drift`, `fix`, `glance`), the aim request sent to the backend, the mouse counts it returned (`mdx`, `mdy`), held keys, position, and same-tick events such as `advance`, `replan`, `commit urgent`, `glance-start`, `glance-cut`, `jump`, `strafe`, and `cam-drift`. Tracing is on by default and can be toggled with `/control trace on` or `off`.
+While a task runs the mod writes one CSV row per client tick to `control-traces/aim-<timestamp>.csv` in the game directory (next to `mods` and `logs`). Each row records the camera yaw and pitch before and after the tick's mouse step, the route target (`des_yaw`, `aim_x`, `aim_z`, `progress`, current move), the committed steering target and why it changed (`commit`), the gaze offsets (`drift`, `fix`, `glance`), the aim request sent to the backend, the mouse counts it returned (`mdx`, `mdy`), held keys, the steering weights toward the next step axis (`step_w`) and a just-finished step axis (`hold_w`), position, and same-tick events such as `advance`, `replan`, `commit urgent`, `glance-start`, `glance-cut`, `jump`, `strafe`, and `cam-drift`. Tracing is on by default and can be toggled with `/control trace on` or `off`.
 
 ```powershell
 python analysis\analyze_trace.py

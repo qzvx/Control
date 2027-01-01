@@ -55,6 +55,8 @@ public final class PathFollower {
 	private static final int STEER_OVERDUE_TICKS = 6;
 	/** Step-up jumps only launch once the player is lined up with the target cell. */
 	private static final double STEP_ALIGN_LATERAL = 0.17;
+	/** How many moves ahead the steering looks for a step or drop to lean toward. */
+	private static final int STEP_SCAN = 6;
 
 	/** Smooth pitch lookahead distance, in blocks. */
 	private static final double PITCH_LOOKAHEAD = 9.0;
@@ -122,6 +124,9 @@ public final class PathFollower {
 	private double steerPitch;
 	private int steerHold;
 	private int strafeDir;
+	// Step just finished: its axis is held until progress passes releaseAt plus the release ramp.
+	private PathMove releaseMove;
+	private double releaseAt;
 	private float lastYaw;
 	private float lastPitch;
 	private boolean hasAim;
@@ -174,6 +179,7 @@ public final class PathFollower {
 		this.steerReady = false;
 		this.steerHold = 0;
 		this.strafeDir = 0;
+		this.releaseMove = null;
 		this.hasAim = false;
 		this.relaxTicks = 0;
 		this.jumpMoveIndex = -1;
@@ -250,6 +256,7 @@ public final class PathFollower {
 		this.stuckProgressAnchor = 0.0;
 		this.steerReady = false;
 		this.steerHold = 0;
+		this.releaseMove = null;
 	}
 
 	private void resetMoveTracking() {
@@ -264,6 +271,7 @@ public final class PathFollower {
 		this.path.clear();
 		this.path.addAll(moves);
 		this.index = 0;
+		this.releaseMove = null;
 		rebuildSpline();
 		this.progress = 0.0;
 	}
@@ -582,25 +590,37 @@ public final class PathFollower {
 	}
 
 	/**
-	 * Point to aim at this tick. A step or drop keeps the aim on its own axis,
-	 * held a little ahead of the player, for the whole transition: before the
-	 * hop, while airborne and after landing beside the destination centre. A
-	 * level move aims at a visible forward point on the smoothed route. Either
-	 * way the aim point never sits underfoot, so the bearing cannot sweep
-	 * around as the player passes it.
+	 * Point to aim at this tick. The base is pure pursuit on the smoothed
+	 * route. As a step or drop comes up, the heading eases onto that step's
+	 * axis, stays on it for the whole transition (before the hop, while
+	 * airborne and after landing beside the destination centre), and holds it
+	 * for a moment after landing before easing back to the route. The aim
+	 * point never sits underfoot, so the bearing cannot sweep around as the
+	 * player passes it.
 	 */
-	private double[] aimPoint(PathMove move, LocalPlayer player, double px, double pz, double lookahead) {
-		if (move.type() == MoveType.ASCEND || move.type() == MoveType.DESCEND) {
-			return Steering.centreAhead(move, px, pz, Steering.STEP_REACH);
-		}
-		if (!this.spline.isEmpty()) {
-			double[] point = Steering.routePoint(this.spline, this.progress, px, pz,
-					player.blockPosition().getY(), lookahead, Steering.DEFAULT_REACH, this::walkableCell);
-			if (point != null) {
-				return point;
+	private double[] aimPoint(PathMove move, double px, double pz, double lookahead, TaskContext ctx) {
+		PathMove step = null;
+		boolean onStep = false;
+		for (int j = this.index; j < Math.min(this.path.size(), this.index + STEP_SCAN); j++) {
+			PathMove candidate = this.path.get(j);
+			if (isStep(candidate)) {
+				step = candidate;
+				onStep = j == this.index;
+				break;
 			}
 		}
-		return Steering.centreAhead(move, px, pz, Steering.STEP_REACH);
+		double weight = step == null ? 0.0 : (onStep ? 1.0 : Steering.approachWeight(step, px, pz));
+		double release = 0.0;
+		if (this.releaseMove != null) {
+			release = Steering.releaseWeight(this.progress, this.releaseAt);
+			if (release <= 0.0) {
+				this.releaseMove = null;
+			}
+		}
+		double[] point = Steering.aimPoint(this.spline, this.progress, px, pz, lookahead, move, step, onStep,
+				this.releaseMove, release);
+		ctx.trace.blend(weight, release * (1.0 - weight));
+		return point;
 	}
 
 	/** Perpendicular distance from the player to the source-to-destination step axis. */
@@ -685,7 +705,7 @@ public final class PathFollower {
 
 		// Target point on the smoothed curve.
 		double lookahead = clamp(LOOKAHEAD_BASE + LOOKAHEAD_SPEED * speed, LOOKAHEAD_MIN, LOOKAHEAD_MAX);
-		double[] target = aimPoint(move, player, px, pz, lookahead);
+		double[] target = aimPoint(move, px, pz, lookahead, ctx);
 		ctx.trace.route(this.index, move.type().name(), move.fromX(), move.fromY(), move.fromZ(),
 				move.toX(), move.toY(), move.toZ(), this.progress, lookahead, target[0], target[1]);
 		double dx = target[0] - px;
@@ -1155,8 +1175,22 @@ public final class PathFollower {
 		}
 		this.index++;
 		this.lastForwardHeld = false;
+		// Hold the axis of a finished step for a moment, unless the next move is
+		// itself a step: in a staircase the next step has its own axis. Moving
+		// on to an ordinary walk must not cut a hold that is still fading.
+		if (before < this.path.size() && isStep(this.path.get(before))) {
+			this.releaseMove = null;
+			if (this.index < this.path.size() && !isStep(this.path.get(this.index))) {
+				this.releaseMove = this.path.get(before);
+				this.releaseAt = this.progress;
+			}
+		}
 		resetMoveTracking();
 		return this.index >= this.path.size() ? Result.ARRIVED : Result.RUNNING;
+	}
+
+	private static boolean isStep(PathMove move) {
+		return move.type() == MoveType.ASCEND || move.type() == MoveType.DESCEND;
 	}
 
 	private Result requestReplan(TaskContext ctx, String why) {
@@ -1172,6 +1206,7 @@ public final class PathFollower {
 		this.spline = PathSpline.EMPTY;
 		this.progress = 0.0;
 		this.moveS = new double[0];
+		this.releaseMove = null;
 		resetMoveTracking();
 		this.replanReason = why;
 		this.replans++;

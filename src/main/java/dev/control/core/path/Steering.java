@@ -4,30 +4,34 @@ package dev.control.core.path;
  * Chooses the point a route follower aims at on a given tick.
  *
  * <p>The aim point is where the camera points and, because movement keys are
- * camera relative, also the direction the player walks. One rule keeps the
- * heading steady: the aim point stays a minimum distance horizontally from
- * the player, so the bearing never sweeps around a point that is passing
- * underfoot. Any target closer than that distance is pushed out along the
- * same bearing.
+ * camera relative, also the direction the player walks. On the open route that
+ * is plain pure pursuit: a point a little way ahead on the smoothed curve,
+ * never pulled back to a nearer "visible" point, because a sight line tested
+ * from the player's jittery position flickers and snaps the bearing by large
+ * amounts. Because the curve usually bends gently, the bearing changes little
+ * from tick to tick.
+ *
+ * <p>Steps and drops are the exception: a hop needs the player lined up with
+ * the step's own axis, and the player has to keep that heading while flying
+ * and landing. So the heading blends smoothly toward the step axis as the
+ * player approaches along it, stays fully on the axis while the step move is
+ * current, and holds the axis briefly after landing before easing back to the
+ * route. All aim points stay a minimum distance from the player, so tiny
+ * lateral drift cannot swing the bearing around a point passing underfoot.
  */
 public final class Steering {
 	/** Horizontal distance a route aim point keeps from the player, in blocks. */
 	public static final double DEFAULT_REACH = 1.3;
 	/** Shorter reach used while entering a step, in blocks. */
 	public static final double STEP_REACH = 0.9;
-	/** Half-width used for sight lines; slightly narrower than the player. */
-	private static final double LOS_FOOT = 0.295;
-	/** Height difference from the player's feet that still counts as visible. */
-	private static final double LEVEL_TOLERANCE = 0.5;
-	/** Closest route sample tried when searching for the visibility boundary. */
-	private static final double NEAR_MARGIN = 0.2;
-	/** Binary search stops once the visibility boundary is this precise. */
-	private static final double VISIBLE_TOLERANCE = 0.02;
-	private static final int VISIBLE_ITERATIONS = 12;
-	/** A fallback sample this close to the player is treated as underfoot. */
-	private static final double MIN_BEARING_RANGE = 0.05;
-	/** Step used to find a fallback sample that is not underfoot. */
-	private static final double FALLBACK_STEP = 0.25;
+	/** Distance along a step's axis where the heading starts leaning toward it, in blocks. */
+	public static final double STEP_RAMP_START = 3.0;
+	/** Distance along a step's axis where the heading is fully on the step axis, in blocks. */
+	public static final double STEP_RAMP_FULL = 1.3;
+	/** Route progress a finished step's axis is held for, in blocks. */
+	public static final double STEP_RELEASE = 1.4;
+	/** Spline length behind the route end used to measure the exit tangent. */
+	private static final double EXIT_TANGENT = 0.3;
 
 	private Steering() {
 	}
@@ -64,80 +68,131 @@ public final class Steering {
 	}
 
 	/**
-	 * Aim point on the smoothed route for a level move.
+	 * Pure-pursuit aim point on the smoothed route.
 	 *
-	 * <p>The preferred point is {@code lookahead} blocks ahead of progress,
-	 * pulled back to the farthest point that can be reached from the player by
-	 * a straight, footprint-clear line on the player's ground level. Around a
-	 * corner that stops the aim at the visible part of the bend instead of
-	 * cutting through the wall. When no point on that stretch is visible (for
-	 * example while swimming, or right beside a gap) the aim falls back to the
-	 * route just ahead of the player, so the camera follows the route tangent
-	 * instead of a far point that may be around a corner.
+	 * <p>The point is {@code lookahead} blocks ahead of {@code progress} on
+	 * the curve. When that passes the end of the route the point continues
+	 * along the route's exit tangent, so a route that stops mid-run still
+	 * points ahead of the player instead of collapsing onto the last cell.
+	 * Points closer than {@code reach} are pushed out along the same bearing.
 	 *
-	 * @param blockY the player's feet block level, used for the sight line
-	 * @param floor  standing-spot check for the sight line, may be null
-	 * @return {x, z} of the aim point, at least {@code reach} from the player
-	 *         unless the route itself is closer, or null for an empty spline
+	 * @return {x, z} of the aim point, or null for an empty spline
 	 */
-	public static double[] routePoint(PathSpline spline, double progress, double px, double pz, int blockY,
-			double lookahead, double reach, PathSmoother.Floor floor) {
+	public static double[] routePoint(PathSpline spline, double progress, double px, double pz, double lookahead,
+			double reach) {
 		if (spline == null || spline.isEmpty()) {
 			return null;
 		}
 		double length = spline.length();
-		double hi = Math.min(length, progress + Math.max(0.0, lookahead));
-		double lo = Math.min(hi, progress + NEAR_MARGIN);
-		double visibleS = farthestVisible(spline, px, pz, blockY, lo, hi, floor);
-		if (visibleS >= 0.0) {
-			double[] point = spline.at(visibleS);
-			return ray(px, pz, point[0], point[2], reach);
-		}
-		double fallback = lo;
-		double[] point = spline.at(fallback);
-		while (fallback < hi - 1.0e-6 && horizontal(px, pz, point[0], point[2]) < MIN_BEARING_RANGE) {
-			fallback = Math.min(hi, fallback + FALLBACK_STEP);
-			point = spline.at(fallback);
-		}
-		return ray(px, pz, point[0], point[2], reach);
-	}
-
-	/** Farthest route sample in [lo, hi] reachable on foot level, or -1 when none is. */
-	private static double farthestVisible(PathSpline spline, double px, double pz, int blockY,
-			double lo, double hi, PathSmoother.Floor floor) {
-		if (floor == null) {
-			return hi;
-		}
-		if (visible(spline, px, pz, blockY, hi, floor)) {
-			return hi;
-		}
-		if (!visible(spline, px, pz, blockY, lo, floor)) {
-			return -1.0;
-		}
-		// Visibility along a route is monotone in practice: binary search for
-		// the visible/invisible boundary instead of testing every sample.
-		double good = lo;
-		double bad = hi;
-		for (int i = 0; i < VISIBLE_ITERATIONS && bad - good > VISIBLE_TOLERANCE; i++) {
-			double mid = (good + bad) * 0.5;
-			if (visible(spline, px, pz, blockY, mid, floor)) {
-				good = mid;
+		double ahead = Math.max(0.0, progress) + Math.max(0.0, lookahead);
+		double tx;
+		double tz;
+		if (ahead <= length) {
+			double[] point = spline.at(ahead);
+			tx = point[0];
+			tz = point[2];
+		} else {
+			double[] end = spline.at(length);
+			double[] back = spline.at(Math.max(0.0, length - Math.min(EXIT_TANGENT, length)));
+			double dx = end[0] - back[0];
+			double dz = end[2] - back[2];
+			double len = Math.hypot(dx, dz);
+			if (len < 1.0e-6) {
+				tx = end[0];
+				tz = end[2];
 			} else {
-				bad = mid;
+				double extra = ahead - length;
+				tx = end[0] + dx / len * extra;
+				tz = end[2] + dz / len * extra;
 			}
 		}
-		return good;
+		return ray(px, pz, tx, tz, reach);
 	}
 
-	private static boolean visible(PathSpline spline, double px, double pz, int blockY, double s,
-			PathSmoother.Floor floor) {
-		double[] point = spline.at(s);
-		if (Math.abs(point[1] - blockY) > LEVEL_TOLERANCE) {
-			return false;
+	/**
+	 * How strongly the heading should lean onto a step's axis, from 0 on the
+	 * open route to 1 at the destination centre. The weight depends on the
+	 * player's distance to the destination centre along the step axis (the
+	 * projection of the offset onto the source-to-destination direction), so
+	 * stepping sideways off the line barely changes it and the weight changes
+	 * smoothly as the player walks toward the step.
+	 */
+	public static double approachWeight(PathMove step, double px, double pz) {
+		double ax = step.toX() - step.fromX();
+		double az = step.toZ() - step.fromZ();
+		double len = Math.hypot(ax, az);
+		if (len < 1.0e-6) {
+			return 1.0;
 		}
-		return PathSmoother.lineClear(
-				new PathSpline.Vec(px, blockY, pz), new PathSpline.Vec(point[0], blockY, point[2]),
-				floor, LOS_FOOT);
+		double ux = ax / len;
+		double uz = az / len;
+		double along = (step.toX() + 0.5 - px) * ux + (step.toZ() + 0.5 - pz) * uz;
+		return smoothstep((STEP_RAMP_START - along) / (STEP_RAMP_START - STEP_RAMP_FULL));
+	}
+
+	/**
+	 * Hold strength for a just-finished step: 1 right after advancing, easing
+	 * to 0 over {@link #STEP_RELEASE} blocks of route progress so the camera
+	 * finishes the step before turning toward the next leg.
+	 */
+	public static double releaseWeight(double progress, double releaseAt) {
+		return 1.0 - smoothstep((progress - releaseAt) / STEP_RELEASE);
+	}
+
+	/** Hermite ease between 0 and 1, clamped outside [0, 1]. */
+	public static double smoothstep(double t) {
+		double c = Math.max(0.0, Math.min(1.0, t));
+		return c * c * (3.0 - 2.0 * c);
+	}
+
+	/** Point between a and b, weight w of b. */
+	public static double[] blend(double[] a, double[] b, double w) {
+		if (w <= 0.0) {
+			return a;
+		}
+		if (w >= 1.0) {
+			return b;
+		}
+		return new double[] {a[0] + (b[0] - a[0]) * w, a[1] + (b[1] - a[1]) * w};
+	}
+
+	/**
+	 * Aim point for this tick, combining pure pursuit with step handling.
+	 *
+	 * <p>The base is the pure-pursuit point on the route. While a step move is
+	 * current the aim sits on that step's axis; before it, the heading leans
+	 * onto the axis as the player gets close ({@link #approachWeight}); after a
+	 * finished step, the finished step's axis is held and then eased out
+	 * ({@link #releaseWeight}) so the camera does not swing back while the
+	 * player is still carrying the hop's momentum.
+	 *
+	 * @param move        the current move, used when the route has no curve yet
+	 * @param step        the next step move at or after the current one, or null
+	 * @param onStep      true when {@code step} is the current move
+	 * @param releaseMove the step move just completed, or null
+	 * @param release     hold strength 0..1 for {@code releaseMove}
+	 * @return {x, z} of the aim point
+	 */
+	public static double[] aimPoint(PathSpline spline, double progress, double px, double pz, double lookahead,
+			PathMove move, PathMove step, boolean onStep, PathMove releaseMove, double release) {
+		double[] point = routePoint(spline, progress, px, pz, lookahead, DEFAULT_REACH);
+		if (point == null) {
+			return centreAhead(move, px, pz, STEP_REACH);
+		}
+		double weight = 0.0;
+		if (step != null) {
+			weight = onStep ? 1.0 : approachWeight(step, px, pz);
+			if (weight > 0.0) {
+				point = blend(point, centreAhead(step, px, pz, STEP_REACH), weight);
+			}
+		}
+		// A step coming up always wins over a release that is still fading, so
+		// consecutive steps in a staircase never pull the heading two ways.
+		double hold = release * (1.0 - weight);
+		if (releaseMove != null && hold > 0.0) {
+			point = blend(point, centreAhead(releaseMove, px, pz, STEP_REACH), hold);
+		}
+		return point;
 	}
 
 	/**
@@ -155,9 +210,5 @@ public final class Steering {
 		}
 		double scale = reach / dist;
 		return new double[] {px + dx * scale, pz + dz * scale};
-	}
-
-	private static double horizontal(double ax, double az, double bx, double bz) {
-		return Math.hypot(bx - ax, bz - az);
 	}
 }
