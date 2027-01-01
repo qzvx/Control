@@ -67,17 +67,17 @@ public final class HumanTiming {
 
 		/** Ticks between environment glances while travelling. */
 	public int glanceIntervalTicks() {
-		return (int) Math.round(range(70, 220));
+		return (int) Math.round(range(50, 160));
 	}
 
 	/** How long a brief glance away from the travel direction lasts, in ticks. */
 	public int glanceDurationTicks() {
-		return range(4, 12);
+		return range(5, 14);
 	}
 
 	/** Signed yaw offset of a glance, in degrees. */
 	public double glanceYaw() {
-		double value = gaussian() * 10.0;
+		double value = gaussian() * 11.0;
 		return Math.max(-22.0, Math.min(22.0, value));
 	}
 
@@ -89,22 +89,33 @@ public final class HumanTiming {
 
 	/** Ticks between small idle saccades. */
 	public int saccadeIntervalTicks() {
-		return range(16, 52);
+		return range(10, 34);
 	}
 
 	/** Peak amplitude of a small idle saccade, in degrees. */
 	public double saccadeDegrees() {
-		return range(0.3, 1.15);
+		return range(0.35, 1.5);
 	}
 
-	/** Ticks between casual flat-ground hops during a long clear sprint. */
+	/**
+	 * Ticks until the next casual flat-ground hop. Replays show sprint hops in
+	 * chains: often landing into the next jump, sometimes a short beat later,
+	 * and otherwise a longer pause before the next chain.
+	 */
 	public int flatJumpIntervalTicks() {
-		return range(18, 44);
+		double roll = random.nextDouble();
+		if (roll < 0.45) {
+			return range(1, 3);
+		}
+		if (roll < 0.8) {
+			return range(8, 18);
+		}
+		return range(26, 72);
 	}
 
 	/** Ticks between tiny hand-drift adjustments of the aim point. */
 	public int driftIntervalTicks() {
-		return range(18, 62);
+		return range(12, 40);
 	}
 
 	/**
@@ -114,29 +125,51 @@ public final class HumanTiming {
 	 */
 	public int steerHoldTicks(double turnAheadDegrees) {
 		if (turnAheadDegrees > 24.0) {
-			return range(5, 12);
+			return range(4, 10);
 		}
 		if (turnAheadDegrees > 10.0) {
-			return range(8, 18);
+			return range(5, 13);
 		}
 		double roll = random.nextDouble();
 		if (roll < 0.3) {
-			return range(24, 44);
+			return range(14, 26);
 		}
-		if (roll < 0.6) {
-			return range(13, 24);
+		if (roll < 0.7) {
+			return range(8, 16);
 		}
-		return range(8, 16);
+		return range(5, 10);
 	}
 
 	/** Ticks between tiny forward-key relaxations on a long straight walk. */
 	public int walkRelaxIntervalTicks() {
-		return range(90, 240);
+		return range(40, 150);
+	}
+
+	/** How long one forward-key relaxation lasts, in ticks. */
+	public int walkRelaxTicks() {
+		double roll = random.nextDouble();
+		if (roll < 0.6) {
+			return 1;
+		}
+		if (roll < 0.9) {
+			return 2;
+		}
+		return 3;
 	}
 
 	/** Per-session probability of sprinting a long straight stretch. */
 	public double sprintPreference() {
-		return range(0.45, 0.85);
+		return range(0.82, 0.97);
+	}
+
+	/** Ticks a sprint latches on before it is allowed to ease back. */
+	public int sprintRunTicks() {
+		return range(160, 560);
+	}
+
+	/** Ticks spent walking between sprint stretches. */
+	public int sprintRestTicks() {
+		return range(10, 30);
 	}
 
 	/** Per-session amplitude scale for camera hand drift. */

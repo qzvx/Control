@@ -52,6 +52,37 @@ class HumanCoreTest {
 	}
 
 	@Test
+	void timingMatchesReplayCalibration() {
+		HumanTiming timing = new HumanTiming(19L);
+		int chained = 0;
+		int beat = 0;
+		int pause = 0;
+		for (int i = 0; i < 600; i++) {
+			int delay = timing.flatJumpIntervalTicks();
+			assertTrue(delay >= 1 && delay <= 72);
+			if (delay <= 3) {
+				chained++;
+			} else if (delay >= 8 && delay <= 18) {
+				beat++;
+			} else if (delay >= 26) {
+				pause++;
+			}
+		}
+		assertTrue(chained > 150, "most sprint hops should chain on landing or soon after");
+		assertTrue(beat > 100, "some hops should follow a short grounded beat");
+		assertTrue(pause > 40, "some hop chains should end with a longer pause");
+
+		double sprint = timing.sprintPreference();
+		assertTrue(sprint >= 0.82 && sprint <= 0.97, "sprint should stay the default gait like in the replays");
+		int relax = timing.walkRelaxTicks();
+		assertTrue(relax >= 1 && relax <= 3);
+		int straightHold = timing.steerHoldTicks(0.0);
+		assertTrue(straightHold >= 5 && straightHold <= 26);
+		int bendHold = timing.steerHoldTicks(30.0);
+		assertTrue(bendHold >= 4 && bendHold <= 10);
+	}
+
+	@Test
 	void internalAimModelConvergesWithinGrid() {
 		InternalAimModel model = new InternalAimModel(0.15, 42L);
 		model.reset(10.0f, 0.0f);

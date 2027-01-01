@@ -19,14 +19,14 @@ import java.util.SplittableRandom;
  */
 public final class GazeLayer {
 	/** Amplitude scale of one hand-drift adjustment, in degrees. */
-	private static final double DRIFT_STEP = 0.42;
+	private static final double DRIFT_STEP = 0.55;
 	/** How much of the previous drift bias carries into the next adjustment. */
-	private static final double DRIFT_DECAY = 0.8;
-	private static final double DRIFT_LIMIT = 0.85;
-	private static final double DRIFT_PITCH_RATIO = 0.6;
+	private static final double DRIFT_DECAY = 0.78;
+	private static final double DRIFT_LIMIT = 1.05;
+	private static final double DRIFT_PITCH_RATIO = 0.7;
 	/** Fixation offset from accumulated micro-saccades. */
-	private static final double FIXATION_LIMIT = 1.6;
-	private static final double FIXATION_DECAY = 0.86;
+	private static final double FIXATION_LIMIT = 2.0;
+	private static final double FIXATION_DECAY = 0.84;
 
 	private final SplittableRandom random;
 	private final double driftScale;
@@ -184,7 +184,7 @@ public final class GazeLayer {
 		this.driftToPitch = clamp(this.driftPitch * DRIFT_DECAY
 				+ gaussian() * DRIFT_STEP * DRIFT_PITCH_RATIO * this.driftScale,
 				-pitchLimit, pitchLimit);
-		this.driftDuration = 3 + this.random.nextInt(4);
+		this.driftDuration = 2 + this.random.nextInt(4);
 		this.driftElapsed = 0;
 	}
 
@@ -213,7 +213,7 @@ public final class GazeLayer {
 				-FIXATION_LIMIT, FIXATION_LIMIT);
 		this.saccadeTargetPitch = clamp(this.fixationPitch * FIXATION_DECAY + Math.sin(angle) * amp * 0.6,
 				-FIXATION_LIMIT * 0.6, FIXATION_LIMIT * 0.6);
-		this.saccadeDuration = 3 + this.random.nextInt(3);
+		this.saccadeDuration = 2 + this.random.nextInt(3);
 		this.saccadeElapsed = 0;
 	}
 

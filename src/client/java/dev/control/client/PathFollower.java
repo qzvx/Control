@@ -808,7 +808,7 @@ public final class PathFollower {
 				this.relaxTimer = ctx.timing.walkRelaxIntervalTicks();
 				if (forward && player.onGround() && absError < 8.0 && remainingLength > 7.0
 						&& !complexAhead && turnSoon < 10.0 && this.recoveryTicks == 0) {
-					this.relaxTicks = 1;
+					this.relaxTicks = ctx.timing.walkRelaxTicks();
 					forward = false;
 				}
 			}
@@ -878,12 +878,12 @@ public final class PathFollower {
 				this.sprintLatched = false;
 			} else if (this.sprintRunTicks <= 0) {
 				this.sprintLatched = false;
-				this.sprintRestTicks = ctx.timing.range(18, 55);
+				this.sprintRestTicks = ctx.timing.sprintRestTicks();
 			}
 		} else if (eligible && !this.sprintEligibleBefore) {
 			this.sprintLatched = ctx.timing.random().nextDouble() < this.sprintPreference;
 			if (this.sprintLatched) {
-				this.sprintRunTicks = ctx.timing.range(70, 220);
+				this.sprintRunTicks = ctx.timing.sprintRunTicks();
 				this.flatJumpTimer = ctx.timing.range(6, 18);
 			}
 		}

@@ -58,6 +58,28 @@ java {
 	targetCompatibility = JavaVersion.VERSION_25
 }
 
+// Standalone replay decoder, excluded from the mod jar and sources jar.
+sourceSets {
+	replayTool {
+		java.srcDir 'src/replayTool/java'
+		compileClasspath += sourceSets.client.compileClasspath
+		runtimeClasspath += sourceSets.client.runtimeClasspath + sourceSets.replayTool.output
+	}
+}
+
+configurations {
+	replayToolImplementation.extendsFrom implementation
+	replayToolRuntimeOnly.extendsFrom runtimeOnly
+}
+
+tasks.register('decodeReplays', JavaExec) {
+	group = 'replay'
+	description = 'Decodes Flashback .zip replays into per-tick JSONL, sub-tick samples, and events.'
+	mainClass = 'dev.control.replaytool.ReplayExtractor'
+	classpath = sourceSets.replayTool.runtimeClasspath
+	systemProperty 'java.awt.headless', 'true'
+}
+
 test {
 	useJUnitPlatform()
 }
