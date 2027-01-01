@@ -203,6 +203,27 @@ public final class KeyboardModel {
 		}
 	}
 
+	/** Keys currently held down by the model after this tick's apply, e.g. {@code "wj"}. */
+	public String activeKeys() {
+		return keyString(forward.down, backward.down, left.down, right.down, jump.down, sprint.down);
+	}
+
+	/** Keys the task asked for this tick before minimum-hold timers, e.g. {@code "wj"}. */
+	public String wantedKeys() {
+		return keyString(wantForward, wantBackward, wantLeft, wantRight, wantJump, wantSprint);
+	}
+
+	private static String keyString(boolean f, boolean b, boolean l, boolean r, boolean j, boolean s) {
+		StringBuilder sb = new StringBuilder(6);
+		if (f) sb.append('w');
+		if (b) sb.append('b');
+		if (l) sb.append('l');
+		if (r) sb.append('r');
+		if (j) sb.append('j');
+		if (s) sb.append('s');
+		return sb.toString();
+	}
+
 		/** True while any movement key is still held or waiting for its release gap. */
 	public boolean isBusy() {
 		return isBusy(forward) || isBusy(backward) || isBusy(left) || isBusy(right)

@@ -41,6 +41,19 @@ public final class ControlCommands {
 					ctx.getSource().sendFeedback(Component.literal("[control] " + controller.status()));
 					return 1;
 				}))
+				.then(ClientCommands.literal("trace")
+						.executes(ctx -> {
+							ctx.getSource().sendFeedback(Component.literal("[control] " + controller.traceStatus()));
+							return 1;
+						})
+						.then(ClientCommands.literal("on").executes(ctx -> {
+							ctx.getSource().sendFeedback(Component.literal("[control] " + controller.setTraceEnabled(true)));
+							return 1;
+						}))
+						.then(ClientCommands.literal("off").executes(ctx -> {
+							ctx.getSource().sendFeedback(Component.literal("[control] " + controller.setTraceEnabled(false)));
+							return 1;
+						})))
 				.then(ClientCommands.literal("setup").executes(ctx -> {
 					controller.setup();
 					return 1;

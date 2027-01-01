@@ -23,6 +23,7 @@ public final class AimController {
 	private final Minecraft mc;
 	private final HumanTiming timing;
 	private final AbcurvesBackend abcurves;
+	private final AimTrace trace;
 
 	private InternalAimModel internal;
 	private double internalSensitivity = Double.NaN;
@@ -38,10 +39,15 @@ public final class AimController {
 	private long sidecarSteps;
 	private long internalSteps;
 	private String fallbackReason;
+	/** Camera angles right after the last model step, used to spot external mouse/key movement. */
+	private float aimYaw;
+	private float aimPitch;
+	private boolean aimAnglesValid;
 
-	public AimController(Minecraft mc, Path configDir, String modVersion, HumanTiming timing) {
+	public AimController(Minecraft mc, Path configDir, String modVersion, HumanTiming timing, AimTrace trace) {
 		this.mc = mc;
 		this.timing = timing;
+		this.trace = trace;
 		this.abcurves = new AbcurvesBackend(configDir, modVersion);
 		// Client entrypoints run before Minecraft.options exists, so the
 		// internal model is created lazily once a task first asks for aim.
@@ -74,39 +80,59 @@ public final class AimController {
 				if (!this.sidecarMode) {
 					resetInternal(actualYaw, actualPitch);
 				}
-			} else if (this.sidecarMode && this.mc.player != null) {
-				// The player may have moved the mouse or changed sensitivity
-				// while the bot was aiming. Re-anchor the warm sidecar stream
-				// when the camera no longer matches it.
+				this.aimYaw = actualYaw;
+				this.aimPitch = actualPitch;
+				this.aimAnglesValid = player != null;
+			} else if (this.mc.player != null) {
 				LocalPlayer player = this.mc.player;
-				if (!this.abcurves.ensureAnchored(sensitivity(), player.getYRot(), player.getXRot(), 0L)) {
-					fallback("sidecar could not re-anchor");
+				float actualYaw = player.getYRot();
+				float actualPitch = player.getXRot();
+				if (this.aimAnglesValid) {
+					float driftYaw = LookMath.delta(this.aimYaw, actualYaw);
+					float driftPitch = actualPitch - this.aimPitch;
+					if (Math.abs(driftYaw) > 0.05f || Math.abs(driftPitch) > 0.05f) {
+						this.trace.event("cam-drift yaw=" + AimTrace.f(driftYaw, 2)
+								+ " pitch=" + AimTrace.f(driftPitch, 2));
+					}
 				}
-			} else if (!this.sidecarMode && this.mc.player != null) {
-				LocalPlayer player = this.mc.player;
-				double sens = sensitivity();
-				if (this.abcurves.isReady()
-						&& this.abcurves.ensureAnchored(sens, player.getYRot(), player.getXRot(), timing.random().nextLong())) {
-					// The sidecar finished warming up while a task was already
-					// aiming: switch over at the current camera angle.
-					this.sidecarMode = true;
-					this.fallbackReason = null;
-				} else if (this.internal == null) {
-					resetInternal(player.getYRot(), player.getXRot());
+				this.aimYaw = actualYaw;
+				this.aimPitch = actualPitch;
+				this.aimAnglesValid = true;
+				if (this.sidecarMode) {
+					// The player may have moved the mouse or changed sensitivity
+					// while the bot was aiming. Re-anchor the warm sidecar stream
+					// when the camera no longer matches it.
+					if (!this.abcurves.ensureAnchored(sensitivity(), actualYaw, actualPitch, 0L)) {
+						fallback("sidecar could not re-anchor");
+					}
 				} else {
-					// Same guard for the internal model: if the real camera no
-					// longer matches the model state, restart from the real one.
-					float driftYaw = Math.abs(LookMath.delta(this.internal.yaw(), player.getYRot()));
-					float driftPitch = Math.abs(this.internal.pitch() - player.getXRot());
-					if (driftYaw > 0.25f || driftPitch > 0.25f
-							|| Math.abs(this.internalSensitivity - sens) > 1.0e-9) {
-						resetInternal(player.getYRot(), player.getXRot());
+					double sens = sensitivity();
+					if (this.abcurves.isReady()
+							&& this.abcurves.ensureAnchored(sens, actualYaw, actualPitch, timing.random().nextLong())) {
+						// The sidecar finished warming up while a task was already
+						// aiming: switch over at the current camera angle.
+						this.sidecarMode = true;
+						this.fallbackReason = null;
+						this.trace.event("aim:backend abcurves");
+					} else if (this.internal == null) {
+						resetInternal(actualYaw, actualPitch);
+					} else {
+						// Same guard for the internal model: if the real camera no
+						// longer matches the model state, restart from the real one.
+						float driftYaw = Math.abs(LookMath.delta(this.internal.yaw(), actualYaw));
+						float driftPitch = Math.abs(this.internal.pitch() - actualPitch);
+						if (driftYaw > 0.25f || driftPitch > 0.25f
+								|| Math.abs(this.internalSensitivity - sens) > 1.0e-9) {
+							resetInternal(actualYaw, actualPitch);
+							this.trace.event("aim:reanchor-internal");
+						}
 					}
 				}
 			}
 		}
 		this.targetYaw = yaw;
 		this.targetPitch = clampedPitch;
+		this.trace.request(yaw, clampedPitch);
 	}
 
 	/** Applies one model step and turns the player by the resulting mouse counts. */
@@ -139,6 +165,10 @@ public final class AimController {
 		} else {
 			this.quietTicks++;
 		}
+		this.aimYaw = this.mc.player.getYRot();
+		this.aimPitch = this.mc.player.getXRot();
+		this.aimAnglesValid = true;
+		this.trace.aimStep(this.sidecarMode ? "a" : "i", counts.dx(), counts.dy(), this.quietTicks);
 	}
 
 	private InternalAimModel.Counts internalStep(float yaw, float pitch) {
@@ -173,6 +203,7 @@ public final class AimController {
 		if (player != null) {
 			resetInternal(player.getYRot(), player.getXRot());
 		}
+		this.trace.event("aim:fallback " + reason);
 		LOG.warn("ABCurves step failed, continuing with internal aim model: {}", reason);
 	}
 

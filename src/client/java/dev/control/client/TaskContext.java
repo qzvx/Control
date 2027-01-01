@@ -11,12 +11,14 @@ public final class TaskContext {
 	public final HumanTiming timing;
 	public final AimController aim;
 	public final KeyboardModel keys;
+	public final AimTrace trace;
 
-	public TaskContext(Minecraft mc, HumanTiming timing, AimController aim, KeyboardModel keys) {
+	public TaskContext(Minecraft mc, HumanTiming timing, AimController aim, KeyboardModel keys, AimTrace trace) {
 		this.mc = mc;
 		this.timing = timing;
 		this.aim = aim;
 		this.keys = keys;
+		this.trace = trace;
 	}
 
 	public LocalPlayer player() {

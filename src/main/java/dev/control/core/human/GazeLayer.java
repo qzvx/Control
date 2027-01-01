@@ -56,6 +56,8 @@ public final class GazeLayer {
 	private int glanceDuration;
 	private double glanceYaw;
 	private double glancePitch;
+	private double glanceOutYaw;
+	private double glanceOutPitch;
 
 	public GazeLayer(long seed, double driftScale) {
 		this.random = new SplittableRandom(seed);
@@ -86,11 +88,48 @@ public final class GazeLayer {
 		this.saccadeTimer = 12 + random.nextInt(24);
 		this.glanceTimer = 70 + random.nextInt(130);
 		this.glanceTicks = 0;
+		this.glanceOutYaw = 0.0;
+		this.glanceOutPitch = 0.0;
 	}
 
 	/** True while a glance away from the travel direction is active. */
 	public boolean glancing() {
 		return this.glanceTicks > 0;
+	}
+
+	/** Current hand-drift yaw offset, in degrees. */
+	public double driftYaw() {
+		return this.driftYaw;
+	}
+
+	/** Current fixation (micro-saccade) yaw offset, in degrees. */
+	public double fixationYaw() {
+		return this.fixationYaw;
+	}
+
+	/** Glance yaw offset applied on the last call, in degrees. */
+	public double glanceOffsetYaw() {
+		return this.glanceOutYaw;
+	}
+
+	/** Glance pitch offset applied on the last call, in degrees. */
+	public double glanceOffsetPitch() {
+		return this.glanceOutPitch;
+	}
+
+	/** Yaw amplitude a running or upcoming glance is moving toward, in degrees. */
+	public double glanceTargetYaw() {
+		return this.glanceYaw;
+	}
+
+	/** Total duration of the running glance, in ticks. */
+	public int glanceDuration() {
+		return this.glanceDuration;
+	}
+
+	/** Ticks left on the running glance. */
+	public int glanceTicksLeft() {
+		return this.glanceTicks;
 	}
 
 	/**
@@ -157,6 +196,8 @@ public final class GazeLayer {
 
 		double yaw = travelYaw + this.driftYaw + this.fixationYaw + extraYaw;
 		double pitch = clamp(travelPitch + this.driftPitch + this.fixationPitch + extraPitch, -89.0, 89.0);
+		this.glanceOutYaw = extraYaw;
+		this.glanceOutPitch = extraPitch;
 		return new double[] {yaw, pitch};
 	}
 

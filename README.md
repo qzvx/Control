@@ -31,6 +31,8 @@ All commands run on the client and work in singleplayer and on servers where cli
 | `/control stop` | Stop the current task and release all keys |
 | `/control status` | Show the current task and aim backend state |
 | `/control setup` | Check for a Python with NumPy, or create a sidecar environment and install NumPy |
+| `/control trace` | Show whether aim tracing is on and where the newest trace is written |
+| `/control trace on` / `off` | Start or stop recording a per-tick aim trace for each task |
 
 ```text
 /control goto 104 -12 230
@@ -53,6 +55,17 @@ python analysis\replay_metrics.py build\replay-extract --out build\replay-report
 ```
 
 Each replay gets a directory with `ticks.jsonl` (one row per tick: position, yaw, pitch, input flags, motion, mining state), `subtick.jsonl` (four camera and position samples per tick, aligned to the tick row they end on), `events.jsonl` (block updates near the player, used slots, swings, entity motion, flag changes), and `meta.json` (identity, counts, packet totals, decode failures). `analysis\replay_metrics.py` writes `metrics.json` and a self-contained `report.html` with movement and aim distributions. The timing ranges in `HumanTiming`, hop chains, forward relaxations, sprint latching, and gaze amplitudes are calibrated against the three reference recordings (`HUMAN_MOVEMENT`, `Human_Recording`, `Spinning_head_alot`).
+
+## Aim trace
+
+While a task runs the mod writes one CSV row per client tick to `control-traces/aim-<timestamp>.csv` in the game directory (next to `mods` and `logs`). Each row records the camera yaw and pitch before and after the tick's mouse step, the route target (`des_yaw`, `aim_x`, `aim_z`, `progress`, current move), the committed steering target and why it changed (`commit`), the gaze offsets (`drift`, `fix`, `glance`), the aim request sent to the backend, the mouse counts it returned (`mdx`, `mdy`), held keys, position, and same-tick events such as `advance`, `replan`, `commit urgent`, `glance-start`, `glance-cut`, `jump`, `strafe`, and `cam-drift`. Tracing is on by default and can be toggled with `/control trace on` or `off`.
+
+```powershell
+python analysis\analyze_trace.py
+python analysis\analyze_trace.py path\to\aim-20270101-061500.csv --top 20 --rows 40
+```
+
+The analyzer picks the newest trace by default and reports actual camera yaw deltas, route desired-yaw changes, steering commits, glances, the largest swings with their same-tick events, and camera direction reversals.
 
 ## ABCurves sidecar
 
@@ -85,7 +98,7 @@ If Python or the sidecar is unavailable, the mod keeps working with its internal
 
 ## Layout
 
-- `src/main/java/dev/control/core/path`: pure pathfinding, route smoothing, and splines (`PathSearch`, `Goal`, `PathWorld`, `PathSmoother`, `PathSpline`)
+- `src/main/java/dev/control/core/path`: pure pathfinding, route smoothing, and splines (`PathSearch`, `Goal`, `PathWorld`, `PathSmoother`, `PathSpline`, `Steering`)
 - `src/main/java/dev/control/core/human`: pure timing, sensitivity math, fallback aim model, gaze layer, and dwell gate
 - `src/client/java/dev/control/client`: Minecraft client integration, tasks, approach goals, steering follower, input layers, and sidecar bridge
 - `sidecar`: bundled ABCurves runtime, models, and JSON-lines server

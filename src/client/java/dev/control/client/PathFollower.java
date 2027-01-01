@@ -114,6 +114,7 @@ public final class PathFollower {
 	private double sprintPreference = 0.65;
 	private boolean sprintLatched;
 	private boolean sprintEligibleBefore;
+	private boolean sprintOnLast;
 	private int sprintRunTicks;
 	private int sprintRestTicks;
 	private boolean steerReady;
@@ -167,6 +168,7 @@ public final class PathFollower {
 		this.profileReady = false;
 		this.sprintLatched = false;
 		this.sprintEligibleBefore = false;
+		this.sprintOnLast = false;
 		this.sprintRunTicks = 0;
 		this.sprintRestTicks = 0;
 		this.steerReady = false;
@@ -319,6 +321,7 @@ public final class PathFollower {
 		}
 		if (this.escapeTicks > 0) {
 			this.escapeTicks--;
+			ctx.trace.phase("escape");
 			this.lastForwardHeld = false;
 			ctx.keys.forward(false);
 			ctx.keys.backward(true);
@@ -336,6 +339,7 @@ public final class PathFollower {
 			return Result.RUNNING;
 		}
 		if (this.needReplan) {
+			ctx.trace.phase("replan-wait");
 			if (!onFooting(player)) {
 				keepAimAlive(ctx);
 				return Result.RUNNING;
@@ -345,6 +349,7 @@ public final class PathFollower {
 		}
 
 		if (this.search != null && !this.search.isDone()) {
+			ctx.trace.phase("search");
 			this.search.step(EXPANSIONS_PER_TICK);
 			if (!this.search.isDone()) {
 				keepAimAlive(ctx);
@@ -356,6 +361,7 @@ public final class PathFollower {
 				return Result.FAILED;
 			}
 			setPath(result.moves());
+			ctx.trace.event("path " + this.path.size());
 			resetMoveTracking();
 			this.pillar = null;
 			if (this.path.isEmpty()) {
@@ -386,6 +392,7 @@ public final class PathFollower {
 			if (settled && !atDestination(feet, move)) {
 				int ahead = catchUpIndex(feet);
 				if (ahead > this.index) {
+					ctx.trace.event("catchup " + this.index + "->" + ahead);
 					this.index = ahead;
 					resetMoveTracking();
 					move = this.path.get(this.index);
@@ -423,10 +430,12 @@ public final class PathFollower {
 			}
 			if (this.afterBreakPause > 0) {
 				this.afterBreakPause--;
+				ctx.trace.phase("pause");
 				return Result.RUNNING;
 			}
 
 			if (!this.pendingBreaks.isEmpty() || this.mining != null) {
+				ctx.trace.phase("mine");
 				Result mined = tickMining(ctx);
 				if (mined != null) {
 					return mined;
@@ -435,6 +444,7 @@ public final class PathFollower {
 			}
 
 			if (move.type() == MoveType.PILLAR_UP) {
+				ctx.trace.phase("pillar");
 				if (this.pillar == null) {
 					if (ctx.keys.isBusy()) {
 						return Result.RUNNING;
@@ -529,6 +539,7 @@ public final class PathFollower {
 			this.steerYaw = desiredYaw;
 			this.steerPitch = desiredPitch;
 			this.steerHold = ctx.timing.steerHoldTicks(turnSoon);
+			ctx.trace.steer((float) this.steerYaw, (float) this.steerPitch, this.steerHold, "init");
 			return;
 		}
 		double yawError = LookMath.delta((float) this.steerYaw, desiredYaw);
@@ -537,6 +548,7 @@ public final class PathFollower {
 			this.steerYaw = desiredYaw;
 			this.steerPitch = desiredPitch;
 			this.steerHold = 1;
+			ctx.trace.steer((float) this.steerYaw, (float) this.steerPitch, this.steerHold, "precise");
 			return;
 		}
 		this.steerHold--;
@@ -545,14 +557,28 @@ public final class PathFollower {
 		// Give the previous burst a few ticks to settle, but never wait on the
 		// aim model's quiet flag indefinitely: its tiny correction tail would
 		// otherwise hold a stale bearing through a whole corner.
-		boolean due = this.steerHold <= -STEER_OVERDUE_TICKS
-				|| (this.steerHold <= 0 && ctx.aim.isQuiet());
+		boolean overdue = this.steerHold <= -STEER_OVERDUE_TICKS;
+		boolean due = overdue || (this.steerHold <= 0 && ctx.aim.isQuiet());
 		boolean jammed = retargetNow && Math.abs(yawError) > 2.5;
+		String commit = "";
+		if (urgent) {
+			commit = "urgent";
+		}
+		if (jammed) {
+			commit = commit.isEmpty() ? "jam" : commit + "+jam";
+		}
+		if (due && changed) {
+			String dueWhy = overdue ? "due-overdue" : "due-quiet";
+			commit = commit.isEmpty() ? dueWhy : commit + "+" + dueWhy;
+		}
 		if (urgent || jammed || (due && changed)) {
 			this.steerYaw = desiredYaw;
 			this.steerPitch = desiredPitch;
 			this.steerHold = ctx.timing.steerHoldTicks(turnSoon);
+			ctx.trace.event("commit " + commit + " err=" + AimTrace.f(yawError, 1)
+					+ " pitch=" + AimTrace.f(pitchError, 1) + " hold=" + this.steerHold);
 		}
+		ctx.trace.steer((float) this.steerYaw, (float) this.steerPitch, this.steerHold, commit);
 	}
 
 	/**
@@ -634,14 +660,17 @@ public final class PathFollower {
 	 */
 	private Result walk(TaskContext ctx, PathMove move, LocalPlayer player) {
 		this.moveTicks++;
+		ctx.trace.phase("walk");
 		if (move.type() == MoveType.MINE_DOWN && player.onGround()) {
+			ctx.trace.phase("mine-down");
 			return requestReplan(ctx, "mine down finished");
 		}
 		if (move.type() == MoveType.MINE_DOWN) {
+			ctx.trace.phase("mine-down");
 			ctx.keys.releaseMovement(ctx.mc);
 			return Result.RUNNING;
 		}
-		compactPath(player);
+		compactPath(player, ctx);
 		syncProgress(player);
 
 		double px = player.getX();
@@ -657,6 +686,8 @@ public final class PathFollower {
 		// Target point on the smoothed curve.
 		double lookahead = clamp(LOOKAHEAD_BASE + LOOKAHEAD_SPEED * speed, LOOKAHEAD_MIN, LOOKAHEAD_MAX);
 		double[] target = aimPoint(move, player, px, pz, lookahead);
+		ctx.trace.route(this.index, move.type().name(), move.fromX(), move.fromY(), move.fromZ(),
+				move.toX(), move.toY(), move.toZ(), this.progress, lookahead, target[0], target[1]);
 		double dx = target[0] - px;
 		double dz = target[1] - pz;
 		float desiredYaw = Math.hypot(dx, dz) > 0.05
@@ -695,6 +726,8 @@ public final class PathFollower {
 			}
 		}
 		double turnSoon = this.spline.isEmpty() ? 0.0 : this.spline.turnAhead(this.progress, 7.0);
+		ctx.trace.desired(desiredYaw, rawPitch);
+		ctx.trace.flags(complexAhead, turnSoon);
 
 		// A person does not track a path with a continuous servo: they hold a
 		// heading while the hand rests, then make one smooth mouse correction.
@@ -702,6 +735,7 @@ public final class PathFollower {
 		// exactly constant in between (continuously only for interaction focus).
 		float yawError = LookMath.delta(player.getYRot(), desiredYaw);
 		double absError = Math.abs(yawError);
+		ctx.trace.error(absError);
 		boolean retargetNow = player.onGround() && player.horizontalCollision && absError > 8.0;
 		this.pilotHeading(desiredYaw, rawPitch, focusBlend > 0.05, turnSoon, retargetNow, ctx);
 		float steerTarget = (float) this.steerYaw;
@@ -712,8 +746,18 @@ public final class PathFollower {
 		boolean allowGlance = focusBlend < 0.05 && !complexAhead && turnSoon < 22.0
 				&& absError < glanceErrorLimit && speedPerSecond > 2.2 && remainingLength > 6.0
 				&& this.recoveryTicks == 0;
+		boolean wasGlancing = this.gaze.glancing();
 		double[] gazeOut = this.gaze.apply(steerTarget, this.steerPitch, allowGlance, false,
 				speedPerSecond, ctx.timing);
+		boolean nowGlancing = this.gaze.glancing();
+		if (!wasGlancing && nowGlancing) {
+			ctx.trace.event("glance-start target=" + AimTrace.f(this.gaze.glanceTargetYaw(), 1)
+					+ " ticks=" + this.gaze.glanceDuration());
+		} else if (wasGlancing && !nowGlancing) {
+			ctx.trace.event(allowGlance ? "glance-end" : "glance-cut");
+		}
+		ctx.trace.gaze(this.gaze.driftYaw(), this.gaze.fixationYaw(), this.gaze.glanceOffsetYaw(),
+				nowGlancing, allowGlance, focusBlend > 0.05);
 		this.lastYaw = (float) gazeOut[0];
 		this.lastPitch = (float) gazeOut[1];
 		this.hasAim = true;
@@ -722,6 +766,7 @@ public final class PathFollower {
 		boolean forward = absError <= FORWARD_ERROR;
 
 		// Strafe trims residual error through sharper bends, with hysteresis.
+		int strafeBefore = this.strafeDir;
 		if (this.strafeDir == 0) {
 			if (absError >= STRAFE_ENGAGE && absError <= STRAFE_MAX) {
 				this.strafeDir = yawError > 0 ? 1 : -1;
@@ -731,6 +776,10 @@ public final class PathFollower {
 		} else if ((this.strafeDir > 0 && yawError < -STRAFE_ENGAGE)
 				|| (this.strafeDir < 0 && yawError > STRAFE_ENGAGE)) {
 			this.strafeDir = -this.strafeDir;
+		}
+		if (this.strafeDir != strafeBefore) {
+			ctx.trace.event("strafe " + (this.strafeDir == 0 ? "off" : (this.strafeDir > 0 ? "right" : "left"))
+					+ " err=" + AimTrace.f(yawError, 1));
 		}
 		boolean left = forward && this.strafeDir < 0;
 		boolean right = forward && this.strafeDir > 0;
@@ -747,17 +796,21 @@ public final class PathFollower {
 						&& !complexAhead && turnSoon < 10.0 && this.recoveryTicks == 0) {
 					this.relaxTicks = ctx.timing.walkRelaxTicks();
 					forward = false;
+					ctx.trace.event("relax " + this.relaxTicks);
 				}
 			}
 		}
 
 		boolean wet = inWater(player);
 		boolean jump = false;
+		String jumpWhy = "";
 		if (swimming(player)) {
 			jump = true;
+			jumpWhy = "swim";
 		} else if (move.type() == MoveType.ASCEND) {
 			if (wet) {
 				jump = true;
+				jumpWhy = "water-step";
 			} else if (player.onGround()) {
 				if (this.jumpMoveIndex != this.index) {
 					this.jumpMoveIndex = this.index;
@@ -788,6 +841,9 @@ public final class PathFollower {
 				} else {
 					jump = horizontal <= trigger - 0.35 && towardSpeed > 0.03;
 				}
+				if (jump) {
+					jumpWhy = "step";
+				}
 			}
 		} else if (player.onGround() && player.horizontalCollision && forward) {
 			// Recover from clipping a rounded corner: hop if the route ahead is higher.
@@ -799,6 +855,7 @@ public final class PathFollower {
 					&& this.world.floorOffset(move.toX(), move.toY(), move.toZ()) > 0.3;
 			if (aheadY > py + 0.45 || raisedCover) {
 				jump = true;
+				jumpWhy = raisedCover ? "cover" : "collide";
 			}
 		}
 
@@ -838,6 +895,7 @@ public final class PathFollower {
 				&& remainingLength > 4.5 && turnSoon < 14.0 && move.type() == MoveType.WALK
 				&& !move.needsBreaks() && this.flatJumpTimer <= 0 && flatJumpClear(player, move)) {
 			jump = true;
+			jumpWhy = "flat";
 			this.flatJumpTimer = ctx.timing.flatJumpIntervalTicks();
 		}
 
@@ -866,6 +924,7 @@ public final class PathFollower {
 				return requestReplan(ctx, "stuck at " + format(player.blockPosition()));
 			}
 			this.recoveryTicks = ctx.timing.range(5, 8);
+			ctx.trace.event("recover " + this.recoveryTicks);
 			this.strafeDir = 0;
 			this.stuckTicks = 0;
 			this.stuckProgressAnchor = this.progress;
@@ -890,6 +949,13 @@ public final class PathFollower {
 			this.ascendBlockedTicks = 0;
 		}
 
+		if (jump) {
+			ctx.trace.event("jump " + jumpWhy);
+		}
+		if (sprint != this.sprintOnLast) {
+			ctx.trace.event(sprint ? "sprint-on" : "sprint-off");
+			this.sprintOnLast = sprint;
+		}
 		this.lastForwardHeld = forward;
 		ctx.keys.forward(forward);
 		ctx.keys.backward(backpedal);
@@ -901,12 +967,13 @@ public final class PathFollower {
 	}
 
 	/** Drops consumed moves so spline rebuilds for appended legs stay cheap. */
-	private void compactPath(LocalPlayer player) {
+	private void compactPath(LocalPlayer player, TaskContext ctx) {
 		if (this.index < PATH_COMPACT_THRESHOLD || this.mining != null || this.pillar != null
 				|| !this.pendingBreaks.isEmpty()) {
 			return;
 		}
 		int drop = this.index;
+		ctx.trace.event("compact " + drop + " remaining=" + (this.path.size() - drop));
 		this.path.subList(0, drop).clear();
 		this.index -= drop;
 		this.breakMoveIndex = -1;
@@ -1080,6 +1147,12 @@ public final class PathFollower {
 			this.mining = null;
 		}
 		this.pillar = null;
+		int before = this.index;
+		if (before < this.path.size()) {
+			PathMove done = this.path.get(before);
+			ctx.trace.event("advance " + before + "->" + (before + 1) + " " + done.type() + " "
+					+ format(done.fromX(), done.fromY(), done.fromZ()) + ">" + format(done.toX(), done.toY(), done.toZ()));
+		}
 		this.index++;
 		this.lastForwardHeld = false;
 		resetMoveTracking();
@@ -1087,6 +1160,7 @@ public final class PathFollower {
 	}
 
 	private Result requestReplan(TaskContext ctx, String why) {
+		ctx.trace.event("replan " + why);
 		if (this.mining != null) {
 			this.mining.cancel(ctx);
 			this.mining = null;

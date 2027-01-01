@@ -76,6 +76,7 @@ public final class GotoTask implements BotTask {
 		}
 		if (this.reactionTicks > 0) {
 			this.reactionTicks--;
+			ctx.trace.phase("react");
 			return TaskStatus.RUNNING;
 		}
 		ClientLevel level = ctx.level();
@@ -86,7 +87,7 @@ public final class GotoTask implements BotTask {
 		if (this.extension != null) {
 			this.extension.step(EXTENSION_EXPANSIONS_PER_TICK);
 			if (this.extension.isDone()) {
-				TaskStatus done = finishExtension();
+				TaskStatus done = finishExtension(ctx);
 				if (done != null) {
 					return done;
 				}
@@ -215,7 +216,7 @@ public final class GotoTask implements BotTask {
 	 * Applies a finished background leg. Returns a terminal status when the
 	 * task is done or failed, otherwise null to keep running.
 	 */
-	private TaskStatus finishExtension() {
+	private TaskStatus finishExtension(TaskContext ctx) {
 		PathSearch search = this.extension;
 		this.extension = null;
 		PathResult result = search.result();
@@ -259,6 +260,7 @@ public final class GotoTask implements BotTask {
 			this.fallbackLeg = this.extensionFallback;
 		}
 		this.follower.appendPath(result.moves());
+		ctx.trace.event("append " + result.moves().size() + " moves; remaining=" + this.follower.remainingMoves());
 		return null;
 	}
 
