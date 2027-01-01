@@ -10,6 +10,7 @@ import dev.control.core.path.PathResult;
 import dev.control.core.path.PathSearch;
 import dev.control.core.path.PathSmoother;
 import dev.control.core.path.PathSpline;
+import dev.control.core.path.Steering;
 import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -52,8 +53,6 @@ public final class PathFollower {
 	 * never freeze steering on a stale bearing.
 	 */
 	private static final int STEER_OVERDUE_TICKS = 6;
-	/** Slightly narrower than the player so sight lines work while touching a wall. */
-	private static final double LOS_FOOT = 0.295;
 	/** Step-up jumps only launch once the player is lined up with the target cell. */
 	private static final double STEP_ALIGN_LATERAL = 0.17;
 
@@ -557,62 +556,25 @@ public final class PathFollower {
 	}
 
 	/**
-	 * True when the straight horizontal line from (px, pz) to (tx, tz) keeps
-	 * the player footprint on standable cells at level y.
+	 * Point to aim at this tick. A step or drop keeps the aim on its own axis,
+	 * held a little ahead of the player, for the whole transition: before the
+	 * hop, while airborne and after landing beside the destination centre. A
+	 * level move aims at a visible forward point on the smoothed route. Either
+	 * way the aim point never sits underfoot, so the bearing cannot sweep
+	 * around as the player passes it.
 	 */
-	private boolean sightClear(double px, double pz, double tx, double tz, int y) {
-		return PathSmoother.lineClear(
-				new PathSpline.Vec(px, y, pz), new PathSpline.Vec(tx, y, tz),
-				this::walkableCell, LOS_FOOT);
-	}
-
-	/**
-	 * Farthest point up to {@code viewS} on the spline that can be reached
-	 * from the player's current position by a straight, footprint-clear line
-	 * on the current level. Around a corner this stops aiming at a point on
-	 * the far side of the obstacle; the target stays on the visible part of
-	 * the bend until the next leg opens up.
-	 */
-	private double[] visibleLookahead(LocalPlayer player, double px, double pz, double viewS) {
-		if (this.spline.isEmpty() || inWater(player)) {
-			return null;
+	private double[] aimPoint(PathMove move, LocalPlayer player, double px, double pz, double lookahead) {
+		if (move.type() == MoveType.ASCEND || move.type() == MoveType.DESCEND) {
+			return Steering.centreAhead(move, px, pz, Steering.STEP_REACH);
 		}
-		int y = player.blockPosition().getY();
-		double length = this.spline.length();
-		double hiS = Math.min(length, viewS);
-		double loS = Math.min(hiS, this.progress + 0.35);
-		double[] far = visiblePoint(px, pz, y, hiS);
-		if (far != null) {
-			return far;
-		}
-		double[] near = visiblePoint(px, pz, y, loS);
-		if (near == null) {
-			return null;
-		}
-		// Visibility along a route is monotone in practice: binary search for
-		// the visible/invisible boundary instead of testing every sample.
-		for (int i = 0; i < 5 && hiS - loS > 0.2; i++) {
-			double mid = (loS + hiS) * 0.5;
-			double[] point = visiblePoint(px, pz, y, mid);
+		if (!this.spline.isEmpty()) {
+			double[] point = Steering.routePoint(this.spline, this.progress, px, pz,
+					player.blockPosition().getY(), lookahead, Steering.DEFAULT_REACH, this::walkableCell);
 			if (point != null) {
-				near = point;
-				loS = mid;
-			} else {
-				hiS = mid;
+				return point;
 			}
 		}
-		return near;
-	}
-
-	private double[] visiblePoint(double px, double pz, int y, double s) {
-		double[] point = this.spline.at(s);
-		if (Math.abs(point[1] - y) > 0.5) {
-			return null;
-		}
-		if (!sightClear(px, pz, point[0], point[2], y)) {
-			return null;
-		}
-		return point;
+		return Steering.centreAhead(move, px, pz, Steering.STEP_REACH);
 	}
 
 	/** Perpendicular distance from the player to the source-to-destination step axis. */
@@ -694,34 +656,9 @@ public final class PathFollower {
 
 		// Target point on the smoothed curve.
 		double lookahead = clamp(LOOKAHEAD_BASE + LOOKAHEAD_SPEED * speed, LOOKAHEAD_MIN, LOOKAHEAD_MAX);
-		double targetX;
-		double targetZ;
-		if (move.type() == MoveType.ASCEND || move.type() == MoveType.DESCEND) {
-			// Steps and drops are entered through the destination cell centre.
-			// A long lookahead point rounds the corner before the transition
-			// and can pull the player into the side wall or off the wrong edge.
-			targetX = move.toX() + 0.5;
-			targetZ = move.toZ() + 0.5;
-		} else if (!this.spline.isEmpty() && this.spline.length() - this.progress >= 0.2) {
-			double viewS = Math.min(this.spline.length(), this.progress + lookahead);
-			double[] point = visibleLookahead(player, px, pz, viewS);
-			if (point != null) {
-				targetX = point[0];
-				targetZ = point[2];
-			} else if (move.fromY() == move.toY()) {
-				targetX = move.toX() + 0.5;
-				targetZ = move.toZ() + 0.5;
-			} else {
-				double[] near = this.spline.at(Math.min(this.spline.length(), this.progress + 0.4));
-				targetX = near[0];
-				targetZ = near[2];
-			}
-		} else {
-			targetX = move.toX() + 0.5;
-			targetZ = move.toZ() + 0.5;
-		}
-		double dx = targetX - px;
-		double dz = targetZ - pz;
+		double[] target = aimPoint(move, player, px, pz, lookahead);
+		double dx = target[0] - px;
+		double dz = target[1] - pz;
 		float desiredYaw = Math.hypot(dx, dz) > 0.05
 				? LookMath.yaw(dx, 0.0, dz)
 				: (this.hasAim ? this.lastYaw : player.getYRot());
