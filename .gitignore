@@ -43,3 +43,7 @@ replay_*.log
 
 __pycache__/
 *.pyc
+
+# runtime
+
+logs/

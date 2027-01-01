@@ -31,10 +31,14 @@ public final class AbcurvesBackend implements AutoCloseable {
 	private volatile Thread warmupThread;
 	private volatile int generation;
 
+	/** Drift beyond this restarts the stream instead of shifting its origin. */
+	private static final float RESYNC_LIMIT_DEGREES = 8.0f;
+
 	private boolean anchored;
 	private double anchoredSensitivity = Double.NaN;
 	private float streamYaw;
 	private float streamPitch;
+	private long lastSeed = 1L;
 
 	public AbcurvesBackend(Path configDir, String modVersion) {
 		this.configDir = configDir;
@@ -144,30 +148,55 @@ public final class AbcurvesBackend implements AutoCloseable {
 		}
 	}
 
-	/** Anchors the stream at the player's current camera when it is not already in sync. */
+	/**
+	 * Anchors the stream at the player's current camera when it is not already
+	 * in sync. A small drift (rounding, a tick hitch, the player nudging the
+	 * mouse) is corrected by shifting the stream origin so the running motion
+	 * continues; only a large drift or a sensitivity change restarts the
+	 * stream.
+	 */
 	public synchronized boolean ensureAnchored(double sensitivity, float yaw, float pitch, long seed) {
 		SidecarProcess proc = this.process;
 		if (!this.ready || proc == null || this.closed) {
 			return false;
 		}
-		if (this.anchored
-				&& Math.abs(this.anchoredSensitivity - sensitivity) < 1.0e-9
-				&& Math.abs(LookMath.delta(this.streamYaw, yaw)) < 0.05f
-				&& Math.abs(this.streamPitch - pitch) < 0.05f) {
-			return true;
+		float clampedPitch = Math.max(-89.0f, Math.min(89.0f, pitch));
+		if (this.anchored && Math.abs(this.anchoredSensitivity - sensitivity) < 1.0e-9) {
+			float driftYaw = Math.abs(LookMath.delta(this.streamYaw, yaw));
+			float driftPitch = Math.abs(this.streamPitch - clampedPitch);
+			if (driftYaw < 0.05f && driftPitch < 0.05f) {
+				return true;
+			}
+			if (driftYaw < RESYNC_LIMIT_DEGREES && driftPitch < RESYNC_LIMIT_DEGREES) {
+				try {
+					JsonObject resync = new JsonObject();
+					resync.addProperty("op", "resync");
+					resync.addProperty("yaw", yaw);
+					resync.addProperty("pitch", clampedPitch);
+					JsonObject response = proc.request(resync, 1_000L);
+					this.streamYaw = response.get("yaw").getAsFloat();
+					this.streamPitch = response.get("pitch").getAsFloat();
+					return true;
+				} catch (Exception e) {
+					fail(e);
+					return false;
+				}
+			}
 		}
+		long initSeed = seed != 0L ? seed : (this.lastSeed != 0L ? this.lastSeed : 1L);
 		try {
 			JsonObject init = new JsonObject();
 			init.addProperty("op", "init");
 			init.addProperty("sensitivity", sensitivity);
 			init.addProperty("yaw", yaw);
-			init.addProperty("pitch", pitch);
-			init.addProperty("seed", seed);
+			init.addProperty("pitch", clampedPitch);
+			init.addProperty("seed", initSeed);
 			proc.request(init, 5_000L);
 			this.anchored = true;
 			this.anchoredSensitivity = sensitivity;
 			this.streamYaw = yaw;
-			this.streamPitch = pitch;
+			this.streamPitch = clampedPitch;
+			this.lastSeed = initSeed;
 			return true;
 		} catch (Exception e) {
 			fail(e);
@@ -175,8 +204,9 @@ public final class AbcurvesBackend implements AutoCloseable {
 		}
 	}
 
-	/** Advances the model one tick toward the target, returning integer mouse counts. */
-	public synchronized InternalAimModel.Counts step(float targetYaw, float targetPitch) throws IOException {
+	/** Advances the model by {@code elapsedMicros} of real time toward the target. */
+	public synchronized InternalAimModel.Counts step(float targetYaw, float targetPitch, long elapsedMicros)
+			throws IOException {
 		SidecarProcess proc = this.process;
 		if (!this.anchored || proc == null) {
 			throw new IOException("sidecar is not anchored");
@@ -186,6 +216,7 @@ public final class AbcurvesBackend implements AutoCloseable {
 			request.addProperty("op", "step");
 			request.addProperty("yaw", targetYaw);
 			request.addProperty("pitch", targetPitch);
+			request.addProperty("elapsed_us", Math.max(5_000L, Math.min(250_000L, elapsedMicros)));
 			JsonObject response = proc.request(request, 500L);
 			int dx = response.get("dx").getAsInt();
 			int dy = response.get("dy").getAsInt();
@@ -201,16 +232,24 @@ public final class AbcurvesBackend implements AutoCloseable {
 		}
 	}
 
+	/**
+	 * The sidecar failed mid-session. The aim controller falls back to the
+	 * internal model while a fresh sidecar warms up in the background; once it
+	 * is ready the controller switches back at the current camera angle.
+	 */
 	private void fail(Exception e) {
-		LOG.warn("ABCurves sidecar failed mid-session, falling back to internal aim: {}", e.getMessage());
+		LOG.warn("ABCurves sidecar failed mid-session, restarting in background: {}", e.getMessage());
 		SidecarProcess proc = this.process;
 		this.process = null;
 		this.ready = false;
 		this.anchored = false;
-		this.status = "error";
+		this.status = "recovering";
 		this.error = e.getMessage();
 		if (proc != null) {
 			proc.close();
+		}
+		if (!this.closed) {
+			startWarmup();
 		}
 	}
 

@@ -4,14 +4,13 @@ import java.util.List;
 
 /**
  * One edge of a path. {@code breaks} lists blocks that must be removed before
- * the movement can be walked; {@code place} is the cell filled while pillaring.
+ * the movement can be walked.
  */
 public record PathMove(
 		int fromX, int fromY, int fromZ,
 		int toX, int toY, int toZ,
 		MoveType type,
 		List<BlockTarget> breaks,
-		BlockTarget place,
 		int fall,
 		double cost
 ) {

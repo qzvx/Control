@@ -13,9 +13,10 @@ import java.util.Set;
  * occupy; the player body spans y and y+1. {@link #step(int)} performs a bounded
  * number of expansions so the search can be spread over client ticks.
  *
- * <p>World queries are memoized for the lifetime of one search. A search only
- * reads terrain, never changes it, so repeated hazard, support, and passability
- * checks become cheap map lookups instead of live block lookups.
+ * <p>World queries are memoized in a {@link Cache} that can be shared across
+ * searches for a short time, so a replan does not re-read the whole world.
+ * World bits are cached independently of search options; option checks are
+ * applied on top.
  */
 public final class PathSearch {
 	public record Options(int maxFall, boolean allowMining, boolean allowPillar, int maxNodes) {
@@ -30,12 +31,58 @@ public final class PathSearch {
 		public Options withPillar(boolean enabled) {
 			return new Options(maxFall, allowMining, enabled, maxNodes);
 		}
+
+		public Options withMining(boolean enabled) {
+			return new Options(maxFall, enabled, allowPillar, maxNodes);
+		}
+
+		public Options withMaxNodes(int nodes) {
+			return new Options(maxFall, allowMining, allowPillar, nodes);
+		}
+	}
+
+	/**
+	 * Reusable world-query memo shared by searches. Entries expire after a
+	 * short time and are cleared when the backing world changes, so block
+	 * edits and chunk loads are reflected quickly.
+	 */
+	public static final class Cache {
+		private static final long TTL_NANOS = 300_000_000L;
+		final HashMap<Long, Integer> flags = new HashMap<>();
+		final HashMap<Long, Boolean> safe = new HashMap<>();
+		final HashMap<Long, Boolean> stand = new HashMap<>();
+		final HashMap<Long, Double> cost = new HashMap<>();
+		final HashMap<Long, Double> clearance = new HashMap<>();
+		final HashMap<Long, Double> offset = new HashMap<>();
+		private PathWorld owner;
+		private long stamp;
+
+		public void invalidate() {
+			this.flags.clear();
+			this.safe.clear();
+			this.stand.clear();
+			this.cost.clear();
+			this.clearance.clear();
+			this.offset.clear();
+			this.owner = null;
+		}
+
+		boolean prepare(PathWorld world) {
+			long now = System.nanoTime();
+			if (this.owner != world || now - this.stamp > TTL_NANOS) {
+				invalidate();
+				this.owner = world;
+				this.stamp = now;
+				return false;
+			}
+			return true;
+		}
 	}
 
 	// Cardinal steps cover walking, step-ups, drops, water, and the optional
-	// mining moves. Diagonal steps are level walks only: both shared corner
-	// columns must be open, supported, and safe, so a diagonal never clips a
-	// wall or cuts across a gap.
+	// mining moves. Diagonal steps cover level walks, diagonal step-ups and
+	// diagonal drops: shared corner columns must be clear of walls so a
+	// diagonal never clips a wall or cuts across a gap.
 	private static final int[][] DIRS = {
 			{1, 0}, {-1, 0}, {0, 1}, {0, -1}
 	};
@@ -45,8 +92,20 @@ public final class PathSearch {
 	private static final double DIAGONAL_COST = Math.sqrt(2.0);
 	private static final double BREAK_PENALTY = 0.18;
 	private static final double PLACE_COST = 2.2;
-	private static final double WATER_PENALTY = 0.2;
+	private static final double STEP_UP_COST = 0.55;
+	private static final double SHALLOW_WATER_COST = 0.6;
+	private static final double DEEP_WATER_COST = 3.5;
 	private static final double SWIM_OUT_COST = 0.6;
+	private static final double CLEARANCE_BLOCKED_COST = 0.12;
+	private static final double CLEARANCE_EDGE_COST = 0.08;
+	private static final double CLEARANCE_MAX = 0.5;
+	/**
+	 * Tallest partial block allowed in a destination feet cell during a
+	 * one-block jump. The jump apex is about 1.25 blocks, so only snow layers
+	 * and carpets (up to 0.16) add little enough height; a path or farmland
+	 * block (0.9375) on top of a full block needs nearly two blocks of rise.
+	 */
+	public static final double JUMPABLE_STEP_OFFSET = 0.16;
 
 	private static final int PASSABLE = 1;
 	private static final int SUPPORT = 2;
@@ -77,6 +136,7 @@ public final class PathSearch {
 	private final PathWorld world;
 	private final Goal goal;
 	private final Options options;
+	private final Cache cache;
 	private final Pos start;
 
 	private final PriorityQueue<Open> open = new PriorityQueue<>();
@@ -84,10 +144,6 @@ public final class PathSearch {
 	private final HashMap<Pos, Link> parents = new HashMap<>();
 	private final Set<Pos> closed = new HashSet<>();
 	private final List<Edge> edges = new ArrayList<>(24);
-	private final HashMap<Long, Integer> flagCache = new HashMap<>();
-	private final HashMap<Long, Boolean> safeCache = new HashMap<>();
-	private final HashMap<Long, Boolean> standCache = new HashMap<>();
-	private final HashMap<Long, Double> costCache = new HashMap<>();
 
 	private long order;
 	private int expanded;
@@ -97,9 +153,15 @@ public final class PathSearch {
 	private List<PathMove> moves = List.of();
 
 	public PathSearch(PathWorld world, int startX, int startY, int startZ, Goal goal, Options options) {
+		this(world, startX, startY, startZ, goal, options, new Cache());
+	}
+
+	public PathSearch(PathWorld world, int startX, int startY, int startZ, Goal goal, Options options, Cache cache) {
 		this.world = world;
 		this.goal = goal;
 		this.options = options;
+		this.cache = cache == null ? new Cache() : cache;
+		this.cache.prepare(world);
 		// A swimmer's feet may sit below the surface while the body floats.
 		// Navigation nodes for water columns always live at the surface cell,
 		// so lift a water start to the top water cell before planning.
@@ -209,6 +271,8 @@ public final class PathSearch {
 			int tz = z + dir[1];
 			if (!world.isLoaded(tx, tz) || !world.isLoaded(tx, z) || !world.isLoaded(x, tz)) continue;
 			considerDiagonalWalk(p, tx, y, tz);
+			considerDiagonalStepUp(p, tx, tz);
+			considerDiagonalDrop(p, tx, tz);
 		}
 
 		considerPillarUp(p);
@@ -217,18 +281,73 @@ public final class PathSearch {
 
 	/** Level diagonal walk; both shared corner columns must be fully walkable. */
 	private void considerDiagonalWalk(Pos p, int tx, int ty, int tz) {
-		if (!levelOpen(tx, ty, tz) || !standable(tx, ty, tz)) return;
+		if (!columnClear(tx, ty, tz) || !standable(tx, ty, tz)) return;
 		int cx = tx;
 		int cz = p.z;
-		if (!levelOpen(cx, ty, cz) || !standable(cx, ty, cz)) return;
+		if (!columnClear(cx, ty, cz) || !standable(cx, ty, cz)) return;
 		cx = p.x;
 		cz = tz;
-		if (!levelOpen(cx, ty, cz) || !standable(cx, ty, cz)) return;
-		double cost = DIAGONAL_COST + (water(tx, ty, tz) ? WATER_PENALTY : 0.0);
-		addEdge(p, tx, ty, tz, MoveType.WALK, List.of(), null, 0, cost);
+		if (!columnClear(cx, ty, cz) || !standable(cx, ty, cz)) return;
+		double cost = DIAGONAL_COST + waterPenalty(tx, ty, tz) + clearance(tx, ty, tz);
+		addEdge(p, tx, ty, tz, MoveType.WALK, List.of(), 0, cost);
 	}
 
-	private boolean levelOpen(int x, int y, int z) {
+	/** Diagonal jump up one block; shared corners must not form walls above the step. */
+	private void considerDiagonalStepUp(Pos p, int tx, int tz) {
+		int y = p.y;
+		int ty = y + 1;
+		if (ty + 1 > world.maxY()) return;
+		if (!columnClear(p.x, y, p.z)) return;
+		// The jump itself happens in the source column: the body rises into
+		// y+1 and y+2, so a low ceiling above the head makes this step
+		// impossible even when the destination column is open.
+		if (!passable(p.x, y + 2, p.z)) return;
+		if (!passable(tx, ty, tz) || !passable(tx, ty + 1, tz)) return;
+		if (floorOffset(tx, ty, tz) > JUMPABLE_STEP_OFFSET) return;
+		if (!support(tx, y, tz) || dangerous(tx, y, tz)) return;
+		if (!safeAround(tx, ty, tz)) return;
+		if (!diagonalStepUpCorner(tx, p.z, y) || !diagonalStepUpCorner(p.x, tz, y)) return;
+		double cost = DIAGONAL_COST + STEP_UP_COST + waterPenalty(tx, ty, tz) + clearance(tx, ty, tz);
+		addEdge(p, tx, ty, tz, MoveType.ASCEND, List.of(), 0, cost);
+	}
+
+	private boolean diagonalStepUpCorner(int cx, int cz, int y) {
+		if (!columnClear(cx, y + 1, cz)) return false;
+		if (dangerous(cx, y + 1, cz) || dangerous(cx, y + 2, cz)) return false;
+		if (support(cx, y, cz)) return true;
+		return columnClear(cx, y, cz) && support(cx, y - 1, cz) && !dangerous(cx, y - 1, cz);
+	}
+
+	/** Diagonal walk off an edge into a lower cell or water. */
+	private void considerDiagonalDrop(Pos p, int tx, int tz) {
+		int y = p.y;
+		int lowest = Math.max(world.minY() + 1, y - options.maxFall);
+		if (!columnClear(tx, y, p.z) || !columnClear(p.x, y, tz)) return;
+		for (int ty = y - 1; ty >= lowest; ty--) {
+			if (!passable(tx, ty, tz) || !passable(tx, ty + 1, tz)) return;
+			if (!safeAround(tx, ty, tz)) return;
+			if (water(tx, ty, tz)) {
+				if (!water(tx, ty + 1, tz)) {
+					int fall = y - ty;
+					double cost = DIAGONAL_COST + 0.32 * fall + waterPenalty(tx, ty, tz) + clearance(tx, ty, tz);
+					addEdge(p, tx, ty, tz, MoveType.DESCEND, List.of(), fall, cost);
+				}
+				return;
+			}
+			if (support(tx, ty - 1, tz)) {
+				if (dangerous(tx, ty - 1, tz)) return;
+				int fall = y - ty;
+				double cost = DIAGONAL_COST + 0.32 * fall + waterPenalty(tx, ty, tz) + clearance(tx, ty, tz);
+				addEdge(p, tx, ty, tz, MoveType.DESCEND, List.of(), fall, cost);
+				return;
+			}
+			if (dangerous(tx, ty - 1, tz)) {
+				return;
+			}
+		}
+	}
+
+	private boolean columnClear(int x, int y, int z) {
 		return passable(x, y, z) && passable(x, y + 1, z);
 	}
 
@@ -250,12 +369,12 @@ public final class PathSearch {
 			if (breaks.isEmpty()) return;
 			if (!standable(tx, ty, tz)) return;
 			double cost = base + BREAK_PENALTY + breakCost(breaks);
-			addEdge(p, tx, ty, tz, MoveType.MINE, breaks, null, 0, cost);
+			addEdge(p, tx, ty, tz, MoveType.MINE, breaks, 0, cost);
 			return;
 		}
 		if (!standable(tx, ty, tz)) return;
-		double cost = base + (water(tx, ty, tz) ? WATER_PENALTY : 0.0);
-		addEdge(p, tx, ty, tz, MoveType.WALK, List.of(), null, 0, cost);
+		double cost = base + waterPenalty(tx, ty, tz) + clearance(tx, ty, tz);
+		addEdge(p, tx, ty, tz, MoveType.WALK, List.of(), 0, cost);
 	}
 
 	/** Jump up one block. Headroom must already be open, never mined. */
@@ -264,12 +383,17 @@ public final class PathSearch {
 		int ty = y + 1;
 		if (ty + 1 > world.maxY()) return;
 		if (!passable(p.x, y + 1, p.z)) return;
+		// Jumping in place needs the cell above the head open too: a two
+		// block high gap (feet + head) leaves no vertical room to rise onto
+		// the step, so the player would just bump the ceiling forever.
+		if (!passable(p.x, y + 2, p.z)) return;
 		if (!passable(tx, ty, tz) || !passable(tx, ty + 1, tz)) return;
+		if (floorOffset(tx, ty, tz) > JUMPABLE_STEP_OFFSET) return;
 		int step = flags(tx, y, tz);
 		if ((step & SUPPORT) == 0 || (step & DANGEROUS) != 0) return;
 		if (!safeAround(tx, ty, tz)) return;
-		double cost = base + 0.55 + (water(tx, ty, tz) ? WATER_PENALTY : 0.0);
-		addEdge(p, tx, ty, tz, MoveType.ASCEND, List.of(), null, 0, cost);
+		double cost = base + STEP_UP_COST + waterPenalty(tx, ty, tz) + clearance(tx, ty, tz);
+		addEdge(p, tx, ty, tz, MoveType.ASCEND, List.of(), 0, cost);
 	}
 
 	/** From a water surface cell, climb out onto a bank one block above the water surface. */
@@ -278,11 +402,13 @@ public final class PathSearch {
 		int ty = y + 2;
 		if (ty + 1 > world.maxY()) return;
 		if (!passable(p.x, y + 1, p.z)) return;
+		if (!passable(p.x, y + 2, p.z)) return;
 		int bank = flags(tx, y + 1, tz);
 		if ((bank & SUPPORT) == 0 || (bank & DANGEROUS) != 0) return;
 		if (!passable(tx, ty, tz) || !passable(tx, ty + 1, tz)) return;
+		if (floorOffset(tx, ty, tz) > JUMPABLE_STEP_OFFSET) return;
 		if (!safeAround(tx, ty, tz)) return;
-		addEdge(p, tx, ty, tz, MoveType.ASCEND, List.of(), null, 0, base + SWIM_OUT_COST);
+		addEdge(p, tx, ty, tz, MoveType.ASCEND, List.of(), 0, base + SWIM_OUT_COST);
 	}
 
 	/** Walk off the edge and drop into the destination column or water. */
@@ -300,7 +426,8 @@ public final class PathSearch {
 				// The first water cell met from above is the surface cell.
 				if (!water(tx, ty + 1, tz)) {
 					int fall = y - ty;
-					addEdge(p, tx, ty, tz, MoveType.DESCEND, List.of(), null, fall, base + 0.32 * fall);
+					double cost = base + 0.32 * fall + waterPenalty(tx, ty, tz) + clearance(tx, ty, tz);
+					addEdge(p, tx, ty, tz, MoveType.DESCEND, List.of(), fall, cost);
 				}
 				return;
 			}
@@ -309,7 +436,8 @@ public final class PathSearch {
 					return;
 				}
 				int fall = y - ty;
-				addEdge(p, tx, ty, tz, MoveType.DESCEND, List.of(), null, fall, base + 0.32 * fall);
+				double cost = base + 0.32 * fall + waterPenalty(tx, ty, tz) + clearance(tx, ty, tz);
+				addEdge(p, tx, ty, tz, MoveType.DESCEND, List.of(), fall, cost);
 				return;
 			}
 			if (dangerous(tx, ty - 1, tz)) {
@@ -329,8 +457,9 @@ public final class PathSearch {
 		if (!passable(x, y, z)) return;
 		if (!pillarBase(x, y, z)) return;
 		if (!passable(x, ny, z) || !passable(x, ny + 1, z)) return;
+		if (floorOffset(x, ny, z) > JUMPABLE_STEP_OFFSET) return;
 		if (!safeAround(x, ny, z)) return;
-		addEdge(p, x, ny, z, MoveType.PILLAR_UP, List.of(), new BlockTarget(x, y, z), 0, PLACE_COST);
+		addEdge(p, x, ny, z, MoveType.PILLAR_UP, List.of(), 0, PLACE_COST);
 	}
 
 	/** Drop one block down the same column; only when mining is enabled. */
@@ -351,15 +480,10 @@ public final class PathSearch {
 		if (!support(x, ny - 1, z) || dangerous(x, ny - 1, z)) return;
 		if (!safeAround(x, ny, z)) return;
 		double cost = 0.30 + (breaks.isEmpty() ? 0.0 : BREAK_PENALTY + breakCost);
-		addEdge(p, x, ny, z, MoveType.MINE_DOWN, breaks, null, 1, cost);
+		addEdge(p, x, ny, z, MoveType.MINE_DOWN, breaks, 1, cost);
 	}
 
-	/**
-	 * A pillar tower stands either on a real support block or on the air column
-	 * above the ground where previous moves placed scaffold blocks. Nodes with
-	 * air below them are only reachable through PILLAR_UP, so continuing up the
-	 * same column is the only way this scan is used.
-	 */
+	/** True when a solid support block lies below the feet cell within pillar range. */
 	private boolean pillarBase(int x, int y, int z) {
 		int limit = Math.max(world.minY() + 1, y - 96);
 		for (int yy = y - 1; yy >= limit; yy--) {
@@ -372,8 +496,8 @@ public final class PathSearch {
 	}
 
 	private void addEdge(Pos from, int tx, int ty, int tz, MoveType type,
-			List<BlockTarget> breaks, BlockTarget place, int fall, double cost) {
-		PathMove move = new PathMove(from.x, from.y, from.z, tx, ty, tz, type, breaks, place, fall, cost);
+			List<BlockTarget> breaks, int fall, double cost) {
+		PathMove move = new PathMove(from.x, from.y, from.z, tx, ty, tz, type, breaks, fall, cost);
 		edges.add(new Edge(new Pos(tx, ty, tz), move));
 	}
 
@@ -385,7 +509,7 @@ public final class PathSearch {
 
 	private int flags(int x, int y, int z) {
 		long key = packed(x, y, z);
-		Integer cached = flagCache.get(key);
+		Integer cached = cache.flags.get(key);
 		if (cached != null) {
 			return cached;
 		}
@@ -394,8 +518,8 @@ public final class PathSearch {
 		if (world.isSupport(x, y, z)) value |= SUPPORT;
 		if (world.isWater(x, y, z)) value |= WATER;
 		if (world.isDangerous(x, y, z)) value |= DANGEROUS;
-		if (options.allowMining && world.isBreakable(x, y, z)) value |= BREAKABLE;
-		flagCache.put(key, value);
+		if (world.isBreakable(x, y, z)) value |= BREAKABLE;
+		cache.flags.put(key, value);
 		return value;
 	}
 
@@ -422,13 +546,52 @@ public final class PathSearch {
 	}
 
 	/**
+	 * Extra cost for entering a water cell: wading is cheap, swimming in deep
+	 * water is expensive so routes prefer a bank unless the crossing is short.
+	 */
+	private double waterPenalty(int x, int y, int z) {
+		if (!water(x, y, z)) {
+			return 0.0;
+		}
+		return SHALLOW_WATER_COST + (water(x, y - 1, z) ? DEEP_WATER_COST : 0.0);
+	}
+
+	/**
+	 * Penalty for walking right against walls or along drop edges. Keeps routes
+	 * a little off obstacles and cliff rims instead of scraping them.
+	 */
+	private double clearance(int x, int y, int z) {
+		long key = packed(x, y, z);
+		Double cached = cache.clearance.get(key);
+		if (cached != null) {
+			return cached;
+		}
+		double value = 0.0;
+		for (int[] dir : DIRS) {
+			int nx = x + dir[0];
+			int nz = z + dir[1];
+			if (!world.isLoaded(nx, nz)) {
+				continue;
+			}
+			if (!columnClear(nx, y, nz)) {
+				value += CLEARANCE_BLOCKED_COST;
+			} else if (!water(nx, y, nz) && !support(nx, y - 1, nz) && !water(nx, y - 1, nz)) {
+				value += CLEARANCE_EDGE_COST;
+			}
+		}
+		value = Math.min(CLEARANCE_MAX, value);
+		cache.clearance.put(key, value);
+		return value;
+	}
+
+	/**
 	 * Checks the floor and surroundings of a destination. Passability of the
 	 * feet and head cells is checked by the caller, so mined destinations can
 	 * be tested before their blocking cells are removed.
 	 */
 	private boolean standable(int x, int y, int z) {
 		long key = packed(x, y, z);
-		Boolean cached = standCache.get(key);
+		Boolean cached = cache.stand.get(key);
 		if (cached != null) {
 			return cached;
 		}
@@ -448,7 +611,7 @@ public final class PathSearch {
 					&& (below & DANGEROUS) == 0
 					&& safeAround(x, y, z);
 		}
-		standCache.put(key, ok);
+		cache.stand.put(key, ok);
 		return ok;
 	}
 
@@ -458,7 +621,7 @@ public final class PathSearch {
 	 */
 	private boolean safeAround(int x, int y, int z) {
 		long key = packed(x, y, z);
-		Boolean cached = safeCache.get(key);
+		Boolean cached = cache.safe.get(key);
 		if (cached != null) {
 			return cached;
 		}
@@ -474,18 +637,29 @@ public final class PathSearch {
 				}
 			}
 		}
-		safeCache.put(key, safe);
+		cache.safe.put(key, safe);
 		return safe;
+	}
+
+	private double floorOffset(int x, int y, int z) {
+		long key = packed(x, y, z);
+		Double cached = cache.offset.get(key);
+		if (cached != null) {
+			return cached;
+		}
+		double value = world.floorOffset(x, y, z);
+		cache.offset.put(key, value);
+		return value;
 	}
 
 	private double breakCost(int x, int y, int z) {
 		long key = packed(x, y, z);
-		Double cached = costCache.get(key);
+		Double cached = cache.cost.get(key);
 		if (cached != null) {
 			return cached;
 		}
 		double cost = world.breakCost(x, y, z);
-		costCache.put(key, cost);
+		cache.cost.put(key, cost);
 		return cost;
 	}
 

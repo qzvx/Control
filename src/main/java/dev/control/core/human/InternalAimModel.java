@@ -26,10 +26,6 @@ public final class InternalAimModel {
 	private float pitch;
 	private float goalYaw;
 	private float goalPitch;
-	private boolean holdSteady;
-
-	private double activeYaw;
-	private double activePitch;
 
 	private Phase phase = Phase.IDLE;
 	private int delay;
@@ -44,7 +40,6 @@ public final class InternalAimModel {
 	private int corrections;
 	private int settledTicks;
 	private boolean firstTarget = true;
-	private long tick;
 
 	public InternalAimModel(double degPerCount, long seed) {
 		this.degPerCount = degPerCount;
@@ -56,8 +51,6 @@ public final class InternalAimModel {
 		this.pitch = pitch;
 		this.goalYaw = yaw;
 		this.goalPitch = pitch;
-		this.activeYaw = yaw;
-		this.activePitch = pitch;
 		this.phase = Phase.IDLE;
 		this.delay = 0;
 		this.freshTarget = false;
@@ -69,8 +62,7 @@ public final class InternalAimModel {
 		this.firstTarget = true;
 	}
 
-	public void setTarget(float targetYaw, float targetPitch, boolean holdSteady) {
-		this.holdSteady = holdSteady;
+	public void setTarget(float targetYaw, float targetPitch) {
 		float clampedPitch = clamp(targetPitch, -89.0f, 89.0f);
 		float nearestYaw = yaw + wrapDegrees(targetYaw - yaw);
 		float yawChange = Math.abs(nearestYaw - goalYaw);
@@ -101,7 +93,6 @@ public final class InternalAimModel {
 	}
 
 	public Counts step() {
-		tick++;
 		if (phase == Phase.MOVING) {
 			moveTicks++;
 			settledTicks = 0;
@@ -149,11 +140,7 @@ public final class InternalAimModel {
 		return phase == Phase.IDLE && delay == 0 && !hasGoalError() && settledTicks >= 1;
 	}
 
-	public boolean isHoldSteady() {
-		return holdSteady;
-	}
-
-	public float yaw() {
+		public float yaw() {
 		return yaw;
 	}
 

@@ -22,12 +22,7 @@ public final class HumanTiming {
 		return clamp((int) Math.round(3.1 + gaussian() * 0.9), 2, 7);
 	}
 
-	/** Short correction latency when already tracking a target, in ticks. */
-	public int correctionReactionTicks() {
-		return clamp((int) Math.round(1.4 + gaussian() * 0.6), 1, 3);
-	}
-
-	/** How long the cursor rests on target before a click is pressed, in ticks. */
+		/** How long the cursor rests on target before a click is pressed, in ticks. */
 	public int dwellTicks() {
 		return clamp((int) Math.round(3.4 + gaussian() * 1.0), 2, 7);
 	}
@@ -70,23 +65,83 @@ public final class HumanTiming {
 		return 2;
 	}
 
-	/** Quiet gap between path segments. */
-	public int segmentPauseTicks() {
-		int roll = random.nextInt(20);
-		if (roll < 10) return 0;
-		if (roll < 16) return 1;
-		if (roll < 19) return 2;
-		return 3 + random.nextInt(3);
+		/** Ticks between environment glances while travelling. */
+	public int glanceIntervalTicks() {
+		return (int) Math.round(range(70, 220));
 	}
 
-	/** How long the bot glances away during a long session pause. */
-	public int glanceTicks() {
-		return 6 + random.nextInt(14);
+	/** How long a brief glance away from the travel direction lasts, in ticks. */
+	public int glanceDurationTicks() {
+		return range(4, 12);
 	}
 
-	/** Ticks a bot pauses between batches of work. */
-	public int sessionPauseTicks() {
-		return clamp((int) Math.round(45 + gaussian() * 20), 15, 120);
+	/** Signed yaw offset of a glance, in degrees. */
+	public double glanceYaw() {
+		double value = gaussian() * 10.0;
+		return Math.max(-22.0, Math.min(22.0, value));
+	}
+
+	/** Signed pitch offset of a glance, in degrees. */
+	public double glancePitch() {
+		double value = gaussian() * 4.0;
+		return Math.max(-10.0, Math.min(10.0, value));
+	}
+
+	/** Ticks between small idle saccades. */
+	public int saccadeIntervalTicks() {
+		return range(16, 52);
+	}
+
+	/** Peak amplitude of a small idle saccade, in degrees. */
+	public double saccadeDegrees() {
+		return range(0.3, 1.15);
+	}
+
+	/** Ticks between casual flat-ground hops during a long clear sprint. */
+	public int flatJumpIntervalTicks() {
+		return range(18, 44);
+	}
+
+	/** Ticks between tiny hand-drift adjustments of the aim point. */
+	public int driftIntervalTicks() {
+		return range(18, 62);
+	}
+
+	/**
+	 * How long a committed travel heading is held before the next steering
+	 * correction is considered, in ticks. Straight stretches keep the hand
+	 * still for a while; a bend coming up brings corrections sooner.
+	 */
+	public int steerHoldTicks(double turnAheadDegrees) {
+		if (turnAheadDegrees > 24.0) {
+			return range(5, 12);
+		}
+		if (turnAheadDegrees > 10.0) {
+			return range(8, 18);
+		}
+		double roll = random.nextDouble();
+		if (roll < 0.3) {
+			return range(24, 44);
+		}
+		if (roll < 0.6) {
+			return range(13, 24);
+		}
+		return range(8, 16);
+	}
+
+	/** Ticks between tiny forward-key relaxations on a long straight walk. */
+	public int walkRelaxIntervalTicks() {
+		return range(90, 240);
+	}
+
+	/** Per-session probability of sprinting a long straight stretch. */
+	public double sprintPreference() {
+		return range(0.45, 0.85);
+	}
+
+	/** Per-session amplitude scale for camera hand drift. */
+	public double driftScale() {
+		return range(0.6, 1.4);
 	}
 
 	public double gaussian() {
@@ -104,11 +159,7 @@ public final class HumanTiming {
 		return min + random.nextInt(max - min + 1);
 	}
 
-	public boolean chance(double probability) {
-		return random.nextDouble() < probability;
-	}
-
-	public static int clamp(int value, int min, int max) {
+	private static int clamp(int value, int min, int max) {
 		return Math.max(min, Math.min(max, value));
 	}
 }

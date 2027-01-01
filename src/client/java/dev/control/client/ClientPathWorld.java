@@ -13,6 +13,8 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 /** Read-only world view for the planner, backed by the live client level. */
 public final class ClientPathWorld implements PathWorld {
@@ -20,6 +22,19 @@ public final class ClientPathWorld implements PathWorld {
 			Blocks.FIRE, Blocks.SOUL_FIRE, Blocks.MAGMA_BLOCK, Blocks.CACTUS, Blocks.SWEET_BERRY_BUSH,
 			Blocks.POWDER_SNOW, Blocks.CAMPFIRE, Blocks.SOUL_CAMPFIRE, Blocks.WITHER_ROSE,
 			Blocks.POINTED_DRIPSTONE, Blocks.LAVA_CAULDRON);
+	/**
+	 * Flush ground blocks a player walks over without jumping. Their collision
+	 * top sits a fraction below a full block, so the player's feet cell is the
+	 * block's own cell and the planner treats that cell as walkable.
+	 */
+	private static final Set<Block> GROUND_COVER = Set.of(
+			Blocks.FARMLAND, Blocks.DIRT_PATH, Blocks.SOUL_SAND, Blocks.MUD);
+	/** Tallest collision top the player auto-steps onto without a jump. */
+	private static final double AUTO_STEP_TOP = 0.601;
+	/** Collision top at or above this counts as a floor for the cell above. */
+	private static final double FLUSH_TOP = 0.99;
+	/** Horizontal footprint a walk-over block must cover. */
+	private static final double MIN_FOOTPRINT = 0.8;
 
 	private final ClientLevel level;
 	private final LocalPlayer player;
@@ -68,13 +83,52 @@ public final class ClientPathWorld implements PathWorld {
 			return false;
 		}
 		FluidState fluid = state.getFluidState();
+		VoxelShape shape = state.getCollisionShape(this.level, new BlockPos(x, y, z));
 		if (!fluid.isEmpty()) {
 			// Water is traversable. Waterlogged solids keep their collision shape
 			// and stay blocked, while plain water columns are open.
-			return fluid.getType().isSame(Fluids.WATER)
-					&& state.getCollisionShape(this.level, new BlockPos(x, y, z)).isEmpty();
+			return fluid.getType().isSame(Fluids.WATER) && shape.isEmpty();
 		}
-		return state.getCollisionShape(this.level, new BlockPos(x, y, z)).isEmpty();
+		if (shape.isEmpty()) {
+			return true;
+		}
+		// Low blocks the player steps straight over: bottom slabs, beds, carpets,
+		// low snow layers and flush ground blocks such as farmland and paths.
+		// Their cell is the cell the player's feet occupy while walking over them.
+		AABB box = shape.bounds();
+		if (box.minY > 0.05) {
+			return false;
+		}
+		if (box.maxX - box.minX < MIN_FOOTPRINT || box.maxZ - box.minZ < MIN_FOOTPRINT) {
+			return false;
+		}
+		if (box.maxY <= AUTO_STEP_TOP) {
+			return true;
+		}
+		return GROUND_COVER.contains(state.getBlock());
+	}
+
+	@Override
+	public double floorOffset(int x, int y, int z) {
+		if (y < this.level.getMinY() || y > this.level.getMaxY() || !isLoaded(x, z)) {
+			return 0.0;
+		}
+		if (!isPassable(x, y, z)) {
+			return 0.0;
+		}
+		BlockState state = state(x, y, z);
+		if (state.isAir() || !state.getFluidState().isEmpty()) {
+			return 0.0;
+		}
+		VoxelShape shape = state.getCollisionShape(this.level, new BlockPos(x, y, z));
+		if (shape.isEmpty()) {
+			return 0.0;
+		}
+		AABB box = shape.bounds();
+		if (box.minY > 0.05) {
+			return 0.0;
+		}
+		return Math.max(0.0, Math.min(1.0, box.maxY));
 	}
 
 	@Override
@@ -86,7 +140,16 @@ public final class ClientPathWorld implements PathWorld {
 		if (state.isAir() || isDangerousState(state) || !state.getFluidState().isEmpty()) {
 			return false;
 		}
-		return state.isCollisionShapeFullBlock(this.level, new BlockPos(x, y, z));
+		// A floor is any non-fluid block whose collision reaches the top of its
+		// cell: full blocks, top slabs, stairs and similar. Flush ground blocks
+		// that sit slightly below the top are walked on in their own cell
+		// instead, so they do not support a cell above them.
+		VoxelShape shape = state.getCollisionShape(this.level, new BlockPos(x, y, z));
+		if (shape.isEmpty()) {
+			return false;
+		}
+		AABB box = shape.bounds();
+		return box.maxY >= FLUSH_TOP && box.maxY <= 1.01;
 	}
 
 	@Override

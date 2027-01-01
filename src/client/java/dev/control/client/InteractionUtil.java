@@ -30,13 +30,7 @@ public final class InteractionUtil {
 		return level.clip(new ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player));
 	}
 
-	/** Raycast from the eye to a point, returning what the crosshair would hit. */
-	public static BlockHitResult raycastTo(Level level, LocalPlayer player, Vec3 target) {
-		Vec3 eye = player.getEyePosition();
-		return level.clip(new ClipContext(eye, target, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player));
-	}
-
-	public static boolean hitsBlock(BlockHitResult hit, BlockPos pos) {
+		public static boolean hitsBlock(BlockHitResult hit, BlockPos pos) {
 		return hit != null && hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(pos);
 	}
 

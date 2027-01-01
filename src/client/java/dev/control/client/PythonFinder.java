@@ -3,6 +3,7 @@ package dev.control.client;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -23,16 +24,15 @@ public final class PythonFinder {
 	}
 
 	public static Path venvPython(Path configDir) {
-		boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
 		Path venv = configDir.resolve("venv");
-		return windows ? venv.resolve("Scripts").resolve("python.exe") : venv.resolve("bin").resolve("python");
+		return isWindows() ? venv.resolve("Scripts").resolve("python.exe") : venv.resolve("bin").resolve("python");
 	}
 
 	/** Candidate interpreter commands in preference order. */
 	public static List<List<String>> candidates(Path configDir) {
 		Set<List<String>> candidates = new LinkedHashSet<>();
-		addScriptCandidate(candidates, configDir.resolve("python.txt"));
-		addScriptCandidate(candidates, envScript("CONTROL_PYTHON"));
+		addConfigFileCandidate(candidates, configDir.resolve("python.txt"));
+		addCommandCandidate(candidates, System.getenv("CONTROL_PYTHON"));
 		Path venv = venvPython(configDir);
 		if (Files.isExecutable(venv)) {
 			candidates.add(List.of(venv.toString()));
@@ -41,11 +41,11 @@ public final class PythonFinder {
 		return new ArrayList<>(candidates);
 	}
 
-	/** Candidates for creating a venv, excluding the venv itself when possible. */
+	/** Candidates for creating a venv, preferring interpreters other than the venv itself. */
 	public static List<List<String>> baseCandidates(Path configDir) {
 		Set<List<String>> candidates = new LinkedHashSet<>();
-		addScriptCandidate(candidates, configDir.resolve("python.txt"));
-		addScriptCandidate(candidates, envScript("CONTROL_PYTHON"));
+		addConfigFileCandidate(candidates, configDir.resolve("python.txt"));
+		addCommandCandidate(candidates, System.getenv("CONTROL_PYTHON"));
 		candidates.addAll(pathCandidates());
 		Path venv = venvPython(configDir);
 		if (Files.isExecutable(venv)) {
@@ -54,35 +54,42 @@ public final class PythonFinder {
 		return new ArrayList<>(candidates);
 	}
 
-	private static Path envScript(String name) {
-		String value = System.getenv(name);
-		return value == null || value.isBlank() ? null : Path.of(value.trim());
+	private static void addConfigFileCandidate(Set<List<String>> candidates, Path file) {
+		if (!Files.isRegularFile(file)) {
+			return;
+		}
+		try {
+			addCommandCandidate(candidates, Files.readString(file, StandardCharsets.UTF_8));
+		} catch (IOException ignored) {
+			// An unreadable override file falls through to the remaining candidates.
+		}
 	}
 
-	private static void addScriptCandidate(Set<List<String>> candidates, Path script) {
-		if (script == null) {
+	private static void addCommandCandidate(Set<List<String>> candidates, String command) {
+		if (command == null || command.isBlank()) {
 			return;
 		}
-		String text = script.toString().trim();
-		if (text.isEmpty()) {
-			return;
+		String text = command.trim();
+		try {
+			if (Files.isRegularFile(Path.of(text))) {
+				candidates.add(List.of(text));
+				return;
+			}
+		} catch (InvalidPathException ignored) {
+			// Not a filesystem path, so treat the value as a command line below.
 		}
-		if (Files.isRegularFile(Path.of(text))) {
-			candidates.add(List.of(text));
-			return;
-		}
-		String[] parts = text.split("\\s+");
-		if (parts.length > 0) {
-			candidates.add(List.of(parts));
-		}
+		candidates.add(List.of(text.split("\\s+")));
+	}
+
+	private static boolean isWindows() {
+		return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
 	}
 
 	private static List<List<String>> pathCandidates() {
 		List<List<String>> list = new ArrayList<>();
-		boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
 		list.add(List.of("python"));
 		list.add(List.of("python3"));
-		if (windows) {
+		if (isWindows()) {
 			list.add(List.of("py", "-3"));
 		}
 		return list;

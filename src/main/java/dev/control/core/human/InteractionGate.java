@@ -1,17 +1,15 @@
 package dev.control.core.human;
 
 /**
- * Dwell gate for clicks. The cursor has to rest on the target face for a
- * sampled number of calm ticks before an interaction may fire; after an action
- * the gate stays closed for a sampled cooldown. No click uses a fixed delay.
+ * Dwell gate for clicks. The cursor must rest on the target face for a sampled
+ * number of calm ticks before an interaction may fire.
  */
 public final class InteractionGate {
-	private enum State { IDLE, WAITING, READY, COOLDOWN }
+	private enum State { IDLE, WAITING, READY }
 
 	private State state = State.IDLE;
 	private int required;
 	private int elapsed;
-	private int cooldown;
 
 	/** Arms the gate with a freshly sampled dwell duration. */
 	public void arm(int dwellTicks) {
@@ -26,14 +24,6 @@ public final class InteractionGate {
 		this.elapsed = 0;
 	}
 
-	/** Closes the gate after an action for the given number of ticks. */
-	public void cooldown(int ticks) {
-		this.state = State.COOLDOWN;
-		this.cooldown = Math.max(0, ticks);
-		this.required = 0;
-		this.elapsed = 0;
-	}
-
 	/**
 	 * Advances the gate one tick while the cursor is on target and calm.
 	 *
@@ -41,14 +31,6 @@ public final class InteractionGate {
 	 */
 	public boolean tick(boolean onTarget, boolean calm) {
 		switch (state) {
-			case COOLDOWN -> {
-				if (cooldown > 0) {
-					cooldown--;
-					return false;
-				}
-				state = State.IDLE;
-				return false;
-			}
 			case WAITING -> {
 				if (onTarget && calm) {
 					elapsed++;
@@ -77,9 +59,5 @@ public final class InteractionGate {
 
 	public boolean isArmed() {
 		return state == State.WAITING || state == State.READY;
-	}
-
-	public boolean isCoolingDown() {
-		return state == State.COOLDOWN && cooldown > 0;
 	}
 }

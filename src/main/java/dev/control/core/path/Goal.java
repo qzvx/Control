@@ -25,26 +25,7 @@ public interface Goal {
 		};
 	}
 
-	static Goal column(int x, int z) {
-		return new Goal() {
-			@Override
-			public boolean test(int px, int py, int pz) {
-				return px == x && pz == z;
-			}
-
-			@Override
-			public double heuristic(int px, int py, int pz) {
-				return horizontal(px - x, pz - z);
-			}
-
-			@Override
-			public String toString() {
-				return "column(" + x + "," + z + ")";
-			}
-		};
-	}
-
-	static Goal within(int x, int y, int z, double radius) {
+		static Goal within(int x, int y, int z, double radius) {
 		return new Goal() {
 			@Override
 			public boolean test(int px, int py, int pz) {

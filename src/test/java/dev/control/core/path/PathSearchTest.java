@@ -15,6 +15,12 @@ class PathSearchTest {
 	private static final char PLANK = 'P';
 	private static final char LAVA = '~';
 	private static final char WATER = 'W';
+	/** Walk-over ground cover such as a dirt path on top of a full block. */
+	private static final char GROUND = 'G';
+	/** A one-layer snow carpet, 0.125 high. */
+	private static final char SNOW = 'S';
+	/** A bottom slab, 0.5 high. */
+	private static final char SLAB = 'L';
 
 	private static final class GridWorld implements PathWorld {
 		private final Map<Long, Character> cells = new HashMap<>();
@@ -79,13 +85,23 @@ class PathSearchTest {
 		@Override
 		public boolean isPassable(int x, int y, int z) {
 			char c = cell(x, y, z);
-			return c == AIR || c == WATER;
+			return c == AIR || c == WATER || c == GROUND || c == SNOW || c == SLAB;
 		}
 
 		@Override
 		public boolean isSupport(int x, int y, int z) {
 			char c = cell(x, y, z);
 			return c == STONE || c == BEDROCK || c == PLANK;
+		}
+
+		@Override
+		public double floorOffset(int x, int y, int z) {
+			return switch (cell(x, y, z)) {
+				case GROUND -> 0.9375;
+				case SLAB -> 0.5;
+				case SNOW -> 0.125;
+				default -> 0.0;
+			};
 		}
 
 		@Override
@@ -152,7 +168,7 @@ class PathSearchTest {
 		world.box(7, 0, -1, 7, 2, 1, LAVA);
 		// Clear the corridor interior again above the floor.
 		world.box(-6, 0, -1, 6, 2, 1, AIR);
-		PathSearch.Options options = PathSearch.Options.defaults().withPillar(false);
+		PathSearch.Options options = PathSearch.Options.defaults();
 		PathResult result = solve(world, 0, 0, 0, Goal.exact(6, 0, 0), options);
 		assertFalse(result.found(), "corridor ends at lava and edges are hazards");
 	}
@@ -162,7 +178,7 @@ class PathSearchTest {
 		GridWorld world = flatWorld();
 		world.box(-1, 0, -1, 6, 2, 1, AIR);
 		world.box(0, 0, 2, 6, 2, 4, LAVA);
-		PathSearch.Options options = PathSearch.Options.defaults().withPillar(false);
+		PathSearch.Options options = PathSearch.Options.defaults();
 		PathResult result = solve(world, 0, 0, 0, Goal.exact(6, 0, 0), options);
 		assertTrue(result.found(), result.reason());
 		// Lava at z=2 touches z=1, so the path must keep to z=0 or z=-1.
@@ -189,7 +205,7 @@ class PathSearchTest {
 		// High platform at y=4, destination 5 blocks lower.
 		world.box(-2, 4, -2, 1, 4, 2, STONE);
 		world.box(-2, 0, -3, 8, 0, 3, AIR);
-		PathSearch.Options options = new PathSearch.Options(3, true, false, 50_000);
+		PathSearch.Options options = PathSearch.Options.defaults().withMining(true).withMaxNodes(50_000);
 		PathResult result = solve(world, 0, 5, 0, Goal.exact(6, 0, 0), options);
 		assertFalse(result.found());
 	}
@@ -204,12 +220,12 @@ class PathSearchTest {
 		world.box(3, 0, -3, 3, 4, 3, STONE);
 		world.box(2, 0, -2, 2, 3, 2, AIR);
 
-		PathSearch.Options mining = new PathSearch.Options(3, true, false, 50_000);
+		PathSearch.Options mining = PathSearch.Options.defaults().withMining(true).withMaxNodes(50_000);
 		PathResult tunnel = solve(world, 0, 0, 0, Goal.exact(6, 0, 0), mining);
 		assertTrue(tunnel.found(), tunnel.reason());
 		assertTrue(tunnel.moves().stream().anyMatch(PathMove::needsBreaks));
 
-		PathSearch.Options noMining = new PathSearch.Options(3, false, false, 50_000);
+		PathSearch.Options noMining = PathSearch.Options.defaults().withMaxNodes(50_000);
 		PathResult blocked = solve(world, 0, 0, 0, Goal.exact(6, 0, 0), noMining);
 		assertFalse(blocked.found());
 	}
@@ -218,7 +234,7 @@ class PathSearchTest {
 	void pillarsUpWithScaffold() {
 		GridWorld world = flatWorld().box(4, 0, -4, 4, 5, 4, STONE);
 		world.box(-1, 0, -1, 2, 6, 1, AIR);
-		PathSearch.Options options = new PathSearch.Options(3, false, true, 50_000);
+		PathSearch.Options options = PathSearch.Options.defaults().withPillar(true).withMaxNodes(50_000);
 
 		GridWorld withBlocks = world.scaffold(true);
 		PathResult result = solve(withBlocks, 0, 0, 0, Goal.exact(0, 3, 0), options);
@@ -242,7 +258,7 @@ class PathSearchTest {
 		world.box(0, 0, 0, 0, 0, 0, STONE);
 		// The ring is solid, so the interior must be restored around the column.
 		// Only the central column can be entered, from above.
-		PathSearch.Options options = new PathSearch.Options(3, true, false, 50_000);
+		PathSearch.Options options = PathSearch.Options.defaults().withMining(true).withMaxNodes(50_000);
 		PathResult result = solve(world, 0, 7, 0, Goal.exact(0, 1, 0), options);
 		assertTrue(result.found(), result.reason());
 		assertEquals(6, result.moves().stream().filter(m -> m.type() == MoveType.MINE_DOWN).count());
@@ -286,6 +302,32 @@ class PathSearchTest {
 		assertTrue(result.found(), result.reason());
 		assertEquals(2, result.moves().size());
 		assertTrue(result.moves().stream().noneMatch(PathMove::isDiagonal));
+	}
+
+	@Test
+	void doesNotStepUpFromUnderALowCeiling() {
+		GridWorld world = flatWorld().box(3, 0, -2, 5, 0, 2, STONE);
+		// A two block high gap over the natural jump-off cell (2, 0, 0):
+		// feet and head fit, but the jump itself has no room to rise.
+		world.set(2, 2, 0, STONE);
+		PathResult result = solve(world, 0, 0, 0, Goal.exact(3, 1, 0), PathSearch.Options.defaults());
+		assertTrue(result.found(), result.reason());
+		assertTrue(result.moves().stream().noneMatch(m ->
+				m.type() == MoveType.ASCEND && m.fromX() == 2 && m.fromZ() == 0));
+		// The plateau is still reachable by stepping up from open sky beside it.
+		assertTrue(result.moves().stream().anyMatch(m -> m.type() == MoveType.ASCEND));
+	}
+
+	@Test
+	void refusesToJumpOntoAPillarFromUnderALowCeiling() {
+		GridWorld world = flatWorld();
+		// A single block pillar at (2, 0, 2), with a two block high gap over
+		// every neighbour: the body fits beside the pillar but cannot jump.
+		world.set(2, 0, 2, STONE);
+		world.box(1, 2, 1, 3, 2, 3, STONE);
+		world.set(2, 2, 2, AIR);
+		PathResult result = solve(world, 0, 0, 0, Goal.exact(2, 1, 2), PathSearch.Options.defaults());
+		assertFalse(result.found(), "a jump under a two block gap cannot reach the pillar");
 	}
 
 	@Test
@@ -363,6 +405,51 @@ class PathSearchTest {
 		assertTrue(result.found(), result.reason());
 		assertEquals(-1, result.moves().get(0).fromY());
 		assertTrue(result.moves().stream().anyMatch(m -> m.type() == MoveType.ASCEND && m.toY() == 0));
+	}
+
+	@Test
+	void doesNotStepUpOntoARaisedGroundCoverCell() {
+		// A dirt path sitting on a full block raises the step to almost two
+		// blocks: same cell model as a normal step, but out of jump reach.
+		GridWorld world = flatWorld();
+		world.box(-1, 0, -1, 6, 3, -1, STONE);
+		world.box(-1, 0, 1, 6, 3, 1, STONE);
+		world.set(3, 0, 0, STONE);
+		world.set(3, 1, 0, GROUND);
+		PathResult result = solve(world, 0, 0, 0, Goal.exact(3, 1, 0), PathSearch.Options.defaults());
+		assertFalse(result.found(), "a 1.94 block rise must not be planned as a step-up");
+	}
+
+	@Test
+	void walksAcrossGroundCoverAtTheSameLevel() {
+		GridWorld world = flatWorld();
+		world.box(-1, 0, -1, 6, 3, -1, STONE);
+		world.box(-1, 0, 1, 6, 3, 1, STONE);
+		world.set(3, 0, 0, GROUND);
+		PathResult result = solve(world, 0, 0, 0, Goal.exact(5, 0, 0), PathSearch.Options.defaults());
+		assertTrue(result.found(), result.reason());
+		assertTrue(result.moves().stream().anyMatch(m -> m.toX() == 3 && m.toY() == 0
+				&& m.type() == MoveType.WALK && !m.needsBreaks()));
+	}
+
+	@Test
+	void stepsUpOntoALowCoverButNotASlab() {
+		GridWorld low = flatWorld();
+		low.box(-1, 0, -1, 6, 3, -1, STONE);
+		low.box(-1, 0, 1, 6, 3, 1, STONE);
+		low.set(3, 0, 0, STONE);
+		low.set(3, 1, 0, SNOW);
+		PathResult snow = solve(low, 0, 0, 0, Goal.exact(3, 1, 0), PathSearch.Options.defaults());
+		assertTrue(snow.found(), snow.reason());
+		assertTrue(snow.moves().stream().anyMatch(m -> m.type() == MoveType.ASCEND && m.toY() == 1));
+
+		GridWorld tall = flatWorld();
+		tall.box(-1, 0, -1, 6, 3, -1, STONE);
+		tall.box(-1, 0, 1, 6, 3, 1, STONE);
+		tall.set(3, 0, 0, STONE);
+		tall.set(3, 1, 0, SLAB);
+		PathResult slab = solve(tall, 0, 0, 0, Goal.exact(3, 1, 0), PathSearch.Options.defaults());
+		assertFalse(slab.found(), "stepping from 0 onto a 0.5 slab in the next cell is a 1.5 rise");
 	}
 
 	@Test

@@ -8,27 +8,38 @@ import java.util.List;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
 /**
- * Samples human aim points inside a block face. Points stay between 0.15 and
- * 0.85 of each face axis and are only accepted when a raycast from the current
- * eye position hits exactly that block and face.
+ * Samples human aim points inside a block face.
+ *
+ * <p>When the current view is known, a face is chosen by angular distance from
+ * the cursor instead of a fixed geometric order, and the sample starts at the
+ * point where the cursor already meets that face, nudged by a small jitter.
+ * That keeps the camera from swinging to unrelated points when the next block
+ * is beside the previous one. Samples are centre-weighted (a truncated normal
+ * around the middle of the face) so clicks rarely land near an occluded edge,
+ * and only points verified by a raycast are accepted.
  */
 public final class AimPoints {
 	public record FaceAim(Vec3 point, float yaw, float pitch, Direction face, BlockHitResult hit) {
 	}
 
-	private static final int MAX_ATTEMPTS = 12;
+	private static final int MAX_ATTEMPTS = 10;
+	private static final double JITTER = 0.06;
+	private static final double MIN_UV = 0.16;
+	private static final double MAX_UV = 0.84;
+	private static final double SIGMA_UV = 0.17;
 
 	private AimPoints() {
 	}
 
-	/** Faces of the block that point toward the eye, most direct first. */
-	public static List<Direction> visibleFaces(Level level, Entity entity, BlockPos pos) {
+	/** Faces of the block whose outward normal points toward the eye. */
+	private static List<Direction> visibleFaces(Entity entity, BlockPos pos) {
 		Vec3 eye = entity.getEyePosition();
 		Vec3 center = new Vec3(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
 		Vec3 toEye = eye.subtract(center);
@@ -44,54 +55,149 @@ public final class AimPoints {
 				faces.add(direction);
 			}
 		}
-		faces.sort(Comparator.comparingDouble((Direction d) -> faceDot(unit, d)).reversed());
 		return faces;
 	}
 
-	private static double faceDot(Vec3 unit, Direction direction) {
-		return unit.x * direction.getStepX() + unit.y * direction.getStepY() + unit.z * direction.getStepZ();
+	/** Unit view vector for vanilla yaw/pitch (pitch positive looking down). */
+	public static Vec3 viewVector(float yaw, float pitch) {
+		double yawRad = Math.toRadians(yaw + 90.0);
+		double pitchRad = Math.toRadians(-pitch);
+		double cos = Math.cos(pitchRad);
+		return new Vec3(Math.cos(yawRad) * cos, Math.sin(pitchRad), Math.sin(yawRad) * cos);
 	}
 
-	/** Samples one aim point on the given face, or null when no ray reaches it. */
+	/** Angle in degrees between the given view and the point from the eye. */
+	public static double angleTo(Vec3 eye, float yaw, float pitch, Vec3 point) {
+		Vec3 dir = point.subtract(eye);
+		double length = dir.length();
+		if (length < 1.0e-6) {
+			return 0.0;
+		}
+		Vec3 unit = dir.scale(1.0 / length);
+		Vec3 view = viewVector(yaw, pitch);
+		double dot = Math.max(-1.0, Math.min(1.0, view.dot(unit)));
+		return Math.toDegrees(Math.acos(dot));
+	}
+
+	/** Samples a centre-weighted aim point on one face, or returns null when no ray reaches it. */
 	public static FaceAim sampleFace(Level level, Entity entity, BlockPos pos, Direction face,
 			HumanTiming timing, double reach) {
+		return sampleFaceNear(level, entity, pos, face, timing, reach,
+				entity.getYRot(), entity.getXRot());
+	}
+
+	/**
+	 * Samples an aim point on the face, starting near where the current view
+	 * ray meets the face plane (clamped inside the face, with small jitter) and
+	 * falling back to centre-weighted interior points.
+	 */
+	public static FaceAim sampleFaceNear(Level level, Entity entity, BlockPos pos, Direction face,
+			HumanTiming timing, double reach, float yaw, float pitch) {
 		Vec3 eye = entity.getEyePosition();
 		Vec3 faceCenter = faceCenter(pos, face);
 		Vec3 normal = new Vec3(face.getStepX(), face.getStepY(), face.getStepZ());
 		if (eye.subtract(faceCenter).dot(normal) <= 0.01) {
 			return null;
 		}
+		Vec3 view = viewVector(yaw, pitch);
+		double[] cursorUv = viewOnFace(eye, view, pos, face);
 		for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-			Vec3 point = pointOnFace(pos, face, timing.range(0.15, 0.85), timing.range(0.15, 0.85));
-			Vec3 outside = point.add(normal.scale(0.002));
-			if (eye.distanceTo(point) > reach) {
-				continue;
+			double u;
+			double v;
+			if (attempt == 0 && cursorUv != null) {
+				u = clamp(cursorUv[0] + timing.gaussian() * JITTER, 0.2, 0.8);
+				v = clamp(cursorUv[1] + timing.gaussian() * JITTER, 0.2, 0.8);
+			} else if (attempt == 1 && cursorUv != null) {
+				// Second try: the plain projection with no jitter.
+				u = clamp(cursorUv[0], 0.22, 0.78);
+				v = clamp(cursorUv[1], 0.22, 0.78);
+			} else {
+				u = clamp(0.5 + timing.gaussian() * SIGMA_UV, MIN_UV, MAX_UV);
+				v = clamp(0.5 + timing.gaussian() * SIGMA_UV, MIN_UV, MAX_UV);
 			}
-			BlockHitResult hit = level.clip(new net.minecraft.world.level.ClipContext(
-					eye, outside, net.minecraft.world.level.ClipContext.Block.OUTLINE,
-					net.minecraft.world.level.ClipContext.Fluid.NONE, entity));
-			if (hit.getType() != HitResult.Type.BLOCK
-					|| !hit.getBlockPos().equals(pos)
-					|| hit.getDirection() != face) {
-				continue;
+			Vec3 point = pointOnFace(pos, face, u, v);
+			FaceAim aim = verify(level, entity, eye, pos, face, point, reach);
+			if (aim != null) {
+				return aim;
 			}
-			double dx = point.x - eye.x;
-			double dy = point.y - eye.y;
-			double dz = point.z - eye.z;
-			return new FaceAim(point, LookMath.yaw(dx, dy, dz), LookMath.pitch(dx, dy, dz), face, hit);
 		}
 		return null;
 	}
 
-	/** Tries visible faces in order and returns the first reachable sample. */
+	private static FaceAim verify(Level level, Entity entity, Vec3 eye, BlockPos pos, Direction face,
+			Vec3 point, double reach) {
+		Vec3 normal = new Vec3(face.getStepX(), face.getStepY(), face.getStepZ());
+		if (eye.distanceTo(point) > reach) {
+			return null;
+		}
+		Vec3 outside = point.add(normal.scale(0.002));
+		BlockHitResult hit = level.clip(new ClipContext(eye, outside, ClipContext.Block.OUTLINE,
+				ClipContext.Fluid.NONE, entity));
+		if (hit.getType() != HitResult.Type.BLOCK
+				|| !hit.getBlockPos().equals(pos)
+				|| hit.getDirection() != face) {
+			return null;
+		}
+		double dx = point.x - eye.x;
+		double dy = point.y - eye.y;
+		double dz = point.z - eye.z;
+		return new FaceAim(point, LookMath.yaw(dx, dy, dz), LookMath.pitch(dx, dy, dz), face, hit);
+	}
+
+	/**
+	 * Picks the face that needs the least turn from the current view and
+	 * returns a verified sample on it.
+	 */
 	public static FaceAim sampleBlock(Level level, Entity entity, BlockPos pos, HumanTiming timing, double reach) {
-		for (Direction face : visibleFaces(level, entity, pos)) {
-			FaceAim sample = sampleFace(level, entity, pos, face, timing, reach);
+		float yaw = entity.getYRot();
+		float pitch = entity.getXRot();
+		Vec3 eye = entity.getEyePosition();
+		List<Direction> faces = visibleFaces(entity, pos);
+		if (faces.isEmpty()) {
+			return null;
+		}
+		List<Direction> ordered = new ArrayList<>(faces);
+		ordered.sort(Comparator.comparingDouble((Direction face) -> {
+			double[] uv = viewOnFace(eye, viewVector(yaw, pitch), pos, face);
+			Vec3 point = uv == null
+					? faceCenter(pos, face)
+					: pointOnFace(pos, face, clamp(uv[0], 0.25, 0.75), clamp(uv[1], 0.25, 0.75));
+			return angleTo(eye, yaw, pitch, point);
+		}));
+		for (Direction face : ordered) {
+			FaceAim sample = sampleFaceNear(level, entity, pos, face, timing, reach, yaw, pitch);
 			if (sample != null) {
 				return sample;
 			}
 		}
 		return null;
+	}
+
+	/**
+	 * Returns {u, v} in face coordinates where the view ray from the eye meets
+	 * the face plane, or null when the ray does not travel toward that face.
+	 */
+	public static double[] viewOnFace(Vec3 eye, Vec3 view, BlockPos pos, Direction face) {
+		Vec3 normal = new Vec3(face.getStepX(), face.getStepY(), face.getStepZ());
+		Vec3 faceCenter = faceCenter(pos, face);
+		double denom = view.dot(normal);
+		if (denom >= -1.0e-4) {
+			// The view is not travelling toward the face from outside.
+			return null;
+		}
+		double t = faceCenter.subtract(eye).dot(normal) / denom;
+		if (t <= 0.0) {
+			return null;
+		}
+		Vec3 hit = eye.add(view.scale(t));
+		double lx = hit.x - pos.getX();
+		double ly = hit.y - pos.getY();
+		double lz = hit.z - pos.getZ();
+		return switch (face.getAxis()) {
+			case Y -> new double[] {lx, lz};
+			case X -> new double[] {ly, lz};
+			case Z -> new double[] {lx, ly};
+		};
 	}
 
 	public static Vec3 faceCenter(BlockPos pos, Direction face) {
@@ -111,5 +217,9 @@ public final class AimPoints {
 			case X -> new Vec3(x + (face == Direction.EAST ? 1.0 : 0.0), y + u, z + v);
 			case Z -> new Vec3(x + u, y + v, z + (face == Direction.SOUTH ? 1.0 : 0.0));
 		};
+	}
+
+	private static double clamp(double value, double min, double max) {
+		return Math.max(min, Math.min(max, value));
 	}
 }

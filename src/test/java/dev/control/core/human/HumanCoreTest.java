@@ -42,16 +42,12 @@ class HumanCoreTest {
 	}
 
 	@Test
-	void gateRespectsCooldownAndDisarm() {
+	void gateDisarmClearsPendingDwell() {
 		InteractionGate gate = new InteractionGate();
-		gate.arm(1);
-		assertTrue(gate.tick(true, true));
-		gate.cooldown(2);
+		gate.arm(2);
 		assertFalse(gate.tick(true, true));
-		assertFalse(gate.tick(true, true));
-		assertFalse(gate.tick(true, true));
-		gate.arm(1);
 		gate.disarm();
+		assertFalse(gate.isArmed());
 		assertFalse(gate.tick(true, true));
 	}
 
@@ -59,14 +55,14 @@ class HumanCoreTest {
 	void internalAimModelConvergesWithinGrid() {
 		InternalAimModel model = new InternalAimModel(0.15, 42L);
 		model.reset(10.0f, 0.0f);
-		model.setTarget(40.0f, -10.0f, true);
+		model.setTarget(40.0f, -10.0f);
 		int moved = 0;
 		int guard = 0;
 		while (!model.isSettled() && guard++ < 200) {
 			InternalAimModel.Counts counts = model.step();
 			if (counts.dx() != 0 || counts.dy() != 0) {
 				moved++;
-				model.setTarget(40.0f, -10.0f, true);
+				model.setTarget(40.0f, -10.0f);
 			}
 		}
 		assertTrue(model.isSettled());

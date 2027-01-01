@@ -1,6 +1,7 @@
 package dev.control.client;
 
 import dev.control.core.human.LookMath;
+import java.util.Locale;
 import net.minecraft.client.player.LocalPlayer;
 
 /** Turns the camera toward a fixed angle through the normal mouse path and waits until it rests. */
@@ -41,7 +42,7 @@ public final class LookTask implements BotTask {
 
 	@Override
 	public String describe() {
-		return "look " + String.format(java.util.Locale.ROOT, "%.1f %.1f", this.yaw, this.pitch);
+		return "look " + String.format(Locale.ROOT, "%.1f %.1f", this.yaw, this.pitch);
 	}
 
 	@Override

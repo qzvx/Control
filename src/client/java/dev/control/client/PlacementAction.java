@@ -1,6 +1,8 @@
 package dev.control.client;
 
 import dev.control.core.human.InteractionGate;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -22,6 +24,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * Places one block into a target cell by clicking a sampled point on a sturdy
@@ -39,6 +42,8 @@ public final class PlacementAction {
 			Blocks.CRAFTING_TABLE, Blocks.COMPOSTER, Blocks.LOOM, Blocks.CARTOGRAPHY_TABLE,
 			Blocks.SMITHING_TABLE, Blocks.STONECUTTER, Blocks.GRINDSTONE, Blocks.FLETCHING_TABLE,
 			Blocks.ENCHANTING_TABLE, Blocks.ENDER_CHEST, Blocks.BEACON, Blocks.CHISELED_BOOKSHELF);
+	/** Minimum ticks between placement clicks. */
+	private static final int USE_COOLDOWN = 4;
 
 	private final BlockPos placePos;
 	private final InteractionGate gate = new InteractionGate();
@@ -48,6 +53,8 @@ public final class PlacementAction {
 	private int pauseTicks;
 	private int settleTicks;
 	private int attempts;
+	private int cooldown;
+	private Direction failedFace;
 	private String failure;
 
 	public PlacementAction(BlockPos placePos) {
@@ -79,6 +86,9 @@ public final class PlacementAction {
 			return Status.FAILED;
 		}
 
+		if (this.cooldown > 0) {
+			this.cooldown--;
+		}
 		if (this.pauseTicks > 0) {
 			this.pauseTicks--;
 			return Status.RUNNING;
@@ -94,7 +104,12 @@ public final class PlacementAction {
 					this.failure = "placement at " + format(this.placePos) + " did not register";
 					return Status.FAILED;
 				}
-				this.support = null;
+				// Keep the same face and point for one retry; only look at a
+				// different support face after it has missed twice.
+				if (this.support != null && this.attempts % 2 == 0) {
+					this.failedFace = this.support.aim.face();
+					this.support = null;
+				}
 				this.gate.disarm();
 				this.pauseTicks = ctx.timing.retryPauseTicks();
 			}
@@ -128,38 +143,58 @@ public final class PlacementAction {
 		ctx.aim.request(this.support.aim.yaw(), this.support.aim.pitch());
 		BlockHitResult hit = InteractionUtil.viewHit(level, player);
 		boolean onFace = InteractionUtil.hitsFace(hit, this.support.pos, this.support.aim.face());
-		if (this.gate.tick(onFace, ctx.aim.isQuiet())) {
+		if (this.cooldown <= 0 && this.gate.tick(onFace, ctx.aim.isQuiet())) {
 			InteractionUtil.useOn(ctx, hit);
+			this.cooldown = USE_COOLDOWN;
 			this.settleTicks = Math.max(2, ctx.timing.placePauseTicks());
 		}
 		return Status.RUNNING;
 	}
 
-	public void cancel(TaskContext ctx) {
+	public void cancel() {
 		this.gate.disarm();
 		this.support = null;
 		this.settleTicks = 0;
 		this.pauseTicks = 0;
+		this.cooldown = 0;
 	}
 
+	/**
+	 * Picks a sturdy neighbour face by angular distance from the current view,
+	 * so the support the player is already looking toward is used first, and
+	 * samples a point near where the cursor already is on that face.
+	 */
 	private Support sampleSupport(TaskContext ctx) {
-		List<Direction> offsets = List.of(
-				Direction.DOWN, Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST, Direction.UP);
 		ClientLevel level = ctx.level();
 		LocalPlayer player = ctx.player();
 		double reach = InteractionUtil.reach(player);
-		for (Direction offset : offsets) {
-			BlockPos supportPos = this.placePos.relative(offset);
-			Direction face = offset.getOpposite();
-			if (!InteractionUtil.isUsableSupport(level, supportPos, face)) {
-				continue;
-			}
-			if (!isSafeSupport(level, supportPos)) {
-				continue;
-			}
-			AimPoints.FaceAim aim = AimPoints.sampleFace(level, player, supportPos, face, ctx.timing, reach);
-			if (aim != null) {
-				return new Support(supportPos, aim);
+		float yaw = player.getYRot();
+		float pitch = player.getXRot();
+		Vec3 eye = player.getEyePosition();
+		List<Direction> offsets = new ArrayList<>(List.of(Direction.values()));
+		offsets.sort(Comparator.comparingDouble((Direction offset) ->
+				AimPoints.angleTo(eye, yaw, pitch, AimPoints.faceCenter(this.placePos.relative(offset),
+						offset.getOpposite()))));
+		// First pass skips a face that already failed twice; second pass allows
+		// it again in case it is the only usable one.
+		for (int pass = 0; pass < 2; pass++) {
+			for (Direction offset : offsets) {
+				Direction face = offset.getOpposite();
+				if (pass == 0 && face == this.failedFace) {
+					continue;
+				}
+				BlockPos supportPos = this.placePos.relative(offset);
+				if (!InteractionUtil.isUsableSupport(level, supportPos, face)) {
+					continue;
+				}
+				if (!isSafeSupport(level, supportPos)) {
+					continue;
+				}
+				AimPoints.FaceAim aim = AimPoints.sampleFaceNear(level, player, supportPos, face,
+						ctx.timing, reach, yaw, pitch);
+				if (aim != null) {
+					return new Support(supportPos, aim);
+				}
 			}
 		}
 		return null;
@@ -170,7 +205,7 @@ public final class PlacementAction {
 		return !state.isAir() && state.getFluidState().isEmpty() && state.isCollisionShapeFullBlock(level, pos);
 	}
 
-	private static boolean isSafeSupport(ClientLevel level, BlockPos pos) {
+	static boolean isSafeSupport(ClientLevel level, BlockPos pos) {
 		BlockState state = level.getBlockState(pos);
 		Block block = state.getBlock();
 		if (block instanceof EntityBlock) {

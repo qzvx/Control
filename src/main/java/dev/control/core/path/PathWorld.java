@@ -21,6 +21,16 @@ public interface PathWorld {
 	}
 
 	/**
+	 * Height of a walk-over collision shape inside a passable feet cell:
+	 * {@code 0} for air, plants and water, {@code 0.9375} for farmland or a
+	 * dirt path on the floor, {@code 0.5} for a bottom slab, and so on. This
+	 * is how much higher the player's feet end up when standing in the cell.
+	 */
+	default double floorOffset(int x, int y, int z) {
+		return 0.0;
+	}
+
+	/**
 	 * True when the feet cell at this position is open and the player can rest
 	 * there: either standing on a solid block or swimming at the water surface.
 	 */

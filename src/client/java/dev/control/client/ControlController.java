@@ -32,47 +32,44 @@ public final class ControlController {
 
 	public void onStartTick(Minecraft client) {
 		if (this.task == null) {
-			// Idle: leave the player's own key mappings untouched.
 			return;
 		}
 		this.keys.beginTick();
 		this.aim.beginTick();
-		if (this.task != null) {
-			String invalid = this.invalidReason();
-			if (invalid != null) {
+
+		String invalid = this.invalidReason();
+		if (invalid != null) {
+			String label = this.taskLabel;
+			this.stopInternal();
+			if (!"disconnected".equals(invalid)) {
+				this.feedback("Stopped " + label + ": " + invalid);
+			}
+		} else {
+			TaskStatus status;
+			try {
+				status = this.task.tick(this.ctx);
+			} catch (RuntimeException e) {
 				String label = this.taskLabel;
 				this.stopInternal();
-				if (!"disconnected".equals(invalid)) {
-					this.feedback("Stopped " + label + ": " + invalid);
-				}
-			} else {
-				TaskStatus status;
-				try {
-					status = this.task.tick(this.ctx);
-				} catch (RuntimeException e) {
-					String label = this.taskLabel;
-					this.stopInternal();
-					this.feedback("Stopped " + label + ": internal error (" + e.getMessage() + ")");
-					status = null;
-				}
-				if (status == TaskStatus.DONE) {
-					String label = this.taskLabel;
-					this.stopInternal();
-					this.feedback("Done: " + label);
-				} else if (status == TaskStatus.FAILED) {
-					String label = this.taskLabel;
-					String why = this.task.failReason();
-					this.stopInternal();
-					this.feedback("Stopped " + label + ": " + (why == null ? "failed" : why));
-				}
+				this.feedback("Stopped " + label + ": internal error (" + e.getMessage() + ")");
+				status = null;
+			}
+			if (status == TaskStatus.DONE) {
+				String label = this.taskLabel;
+				this.stopInternal();
+				this.feedback("Done: " + label);
+			} else if (status == TaskStatus.FAILED) {
+				String label = this.taskLabel;
+				String why = this.task.failReason();
+				this.stopInternal();
+				this.feedback("Stopped " + label + ": " + (why == null ? "failed" : why));
 			}
 		}
+		// stopInternal already released keys and aim when the task ended.
 		if (this.task != null) {
 			this.aim.endTick();
 			this.keys.endTick(this.mc, this.timing);
 		}
-		// When the task ended inside this tick, stopInternal already released
-		// keys and cancelled aim, so no end-of-tick apply is needed.
 	}
 
 	private String invalidReason() {
@@ -136,11 +133,7 @@ public final class ControlController {
 		}
 	}
 
-	public boolean isRunning() {
-		return this.task != null;
-	}
-
-	public String status() {
+		public String status() {
 		StringBuilder builder = new StringBuilder();
 		if (this.task == null) {
 			builder.append("idle");

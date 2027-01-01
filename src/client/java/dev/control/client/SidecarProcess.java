@@ -114,11 +114,7 @@ public final class SidecarProcess implements AutoCloseable {
 		}
 	}
 
-	public boolean isAlive() {
-		return !this.closed && this.process.isAlive();
-	}
-
-	@Override
+		@Override
 	public synchronized void close() {
 		if (this.closed) {
 			return;

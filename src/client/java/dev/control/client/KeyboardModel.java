@@ -95,13 +95,36 @@ public final class KeyboardModel {
 	}
 
 	public void endTick(Minecraft mc, HumanTiming timing) {
-		apply(mc.options.keyUp, forward, wantForward, timing);
-		apply(mc.options.keyDown, backward, wantBackward, timing);
-		apply(mc.options.keyLeft, left, wantLeft, timing);
-		apply(mc.options.keyRight, right, wantRight, timing);
-		apply(mc.options.keyJump, jump, wantJump, timing);
-		apply(mc.options.keySprint, sprint, wantSprint, timing);
+		// Directional corrections are short taps; jump and sprint keep a sampled
+		// minimum hold so they register cleanly. Directional release gaps are
+		// near zero so continuous steering never stutters.
+		apply(mc.options.keyUp, forward, wantForward, 1, 0);
+		apply(mc.options.keyDown, backward, wantBackward, 1, 0);
+		apply(mc.options.keyLeft, left, wantLeft, 1, 0);
+		apply(mc.options.keyRight, right, wantRight, 1, 0);
+		apply(mc.options.keyJump, jump, wantJump, timing.minimumKeyHoldTicks(), timing.keyReleaseLagTicks());
+		apply(mc.options.keySprint, sprint, wantSprint, 2, timing.keyReleaseLagTicks());
 		applyAttack(mc.options.keyAttack);
+	}
+
+	/**
+	 * Releases every movement key the bot owns right now, ignoring hold timers
+	 * and release gaps. Used when movement should stop for an interaction so
+	 * the player does not coast past the spot while aiming.
+	 */
+	public void releaseMovement(Minecraft mc) {
+		forward.reset(mc.options.keyUp);
+		backward.reset(mc.options.keyDown);
+		left.reset(mc.options.keyLeft);
+		right.reset(mc.options.keyRight);
+		jump.reset(mc.options.keyJump);
+		sprint.reset(mc.options.keySprint);
+		wantForward = false;
+		wantBackward = false;
+		wantLeft = false;
+		wantRight = false;
+		wantJump = false;
+		wantSprint = false;
 	}
 
 	private void applyAttack(KeyMapping mapping) {
@@ -133,7 +156,7 @@ public final class KeyboardModel {
 		}
 	}
 
-	private static void apply(KeyMapping mapping, KeyState state, boolean want, HumanTiming timing) {
+	private static void apply(KeyMapping mapping, KeyState state, boolean want, int minHoldTicks, int releaseGapTicks) {
 		boolean wasDown = state.down;
 		if (state.down) {
 			if (want) {
@@ -144,13 +167,13 @@ public final class KeyboardModel {
 				state.holdRemaining--;
 			} else {
 				state.down = false;
-				state.releaseGap = timing.keyReleaseLagTicks();
+				state.releaseGap = releaseGapTicks;
 			}
 		} else if (state.releaseGap > 0) {
 			state.releaseGap--;
 		} else if (want) {
 			state.down = true;
-			state.holdRemaining = Math.max(0, timing.minimumKeyHoldTicks() - 1);
+			state.holdRemaining = Math.max(0, minHoldTicks - 1);
 			state.releaseGap = 0;
 		}
 		if (state.down && !wasDown) {
@@ -180,15 +203,7 @@ public final class KeyboardModel {
 		}
 	}
 
-	public boolean isForwardDown() {
-		return forward.down;
-	}
-
-	public boolean isJumpDown() {
-		return jump.down;
-	}
-
-	/** True while any movement key is still held or waiting for its release gap. */
+		/** True while any movement key is still held or waiting for its release gap. */
 	public boolean isBusy() {
 		return isBusy(forward) || isBusy(backward) || isBusy(left) || isBusy(right)
 				|| isBusy(jump) || isBusy(sprint);

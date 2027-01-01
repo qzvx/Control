@@ -5,18 +5,25 @@ import dev.control.core.path.PathSearch;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.phys.Vec3;
 
-/** Approaches a cell until it is in reach, then places one block into it. */
+/**
+ * Approaches a cell until a usable support face is in reach, then places one
+ * block into it. The approach goal requires a standing cell that can see a
+ * support face, the scaffold block is selected during late approach, the gaze
+ * moves onto the cell before arrival, and placing starts as soon as the cell
+ * is in reach instead of after every movement key has been released.
+ */
 public final class PlaceTask implements BotTask {
-	private static final double FIRST_APPROACH = 2.2;
-	private static final double CLOSE_APPROACH = 1.2;
+	private static final double EQUIP_DISTANCE = 3.6;
+	private static final double FALLBACK_APPROACH = 1.2;
 
 	private final BlockPos target;
-	private final PathSearch.Options options = PathSearch.Options.defaults().withPillar(false);
+	private final PathSearch.Options options = PathSearch.Options.defaults();
 
 	private PathFollower follower;
 	private PlacementAction placement;
 	private int reactionTicks = -1;
 	private int stage;
+	private boolean equipped;
 	private String failure;
 
 	public PlaceTask(BlockPos target) {
@@ -56,36 +63,64 @@ public final class PlaceTask implements BotTask {
 		}
 
 		if (this.follower != null) {
+			this.equipDuringApproach(ctx);
+			if (this.stage == 0 && closeEnough(ctx)) {
+				this.follower.cancel(ctx);
+				this.follower = null;
+				this.placement = new PlacementAction(this.target);
+				return TaskStatus.RUNNING;
+			}
 			PathFollower.Result result = this.follower.tick(ctx);
 			if (result == PathFollower.Result.FAILED) {
-				this.failure = this.follower.failure();
+				String why = this.follower.failure();
+				this.follower = null;
+				if (this.stage == 0) {
+					this.stage = 1;
+					return TaskStatus.RUNNING;
+				}
+				this.failure = why;
 				return TaskStatus.FAILED;
 			}
 			if (result != PathFollower.Result.ARRIVED) {
 				return TaskStatus.RUNNING;
 			}
 			this.follower = null;
-			if (ctx.keys.isBusy()) {
-				return TaskStatus.RUNNING;
-			}
 			this.placement = new PlacementAction(this.target);
 			return TaskStatus.RUNNING;
 		}
 
 		if (this.stage == 0 && closeEnough(ctx)) {
-			if (ctx.keys.isBusy()) {
-				return TaskStatus.RUNNING;
-			}
 			this.placement = new PlacementAction(this.target);
 			return TaskStatus.RUNNING;
 		}
 
 		ClientPathWorld world = new ClientPathWorld(ctx.level(), ctx.player());
-		double radius = this.stage == 0 ? FIRST_APPROACH : CLOSE_APPROACH;
-		Goal goal = Goal.within(this.target.getX(), this.target.getY(), this.target.getZ(), radius);
+		Goal goal = this.stage == 0
+				? new TargetApproachGoal(ctx.level(), ctx.player(), this.target, true)
+				: Goal.within(this.target.getX(), this.target.getY(), this.target.getZ(), FALLBACK_APPROACH);
 		this.follower = new PathFollower(world, goal, this.options);
+		Vec3 focus = Vec3.atCenterOf(this.target);
+		this.follower.setFocus(focus.x, focus.y, focus.z);
 		this.follower.start(ctx.player().blockPosition());
 		return TaskStatus.RUNNING;
+	}
+
+	private void equipDuringApproach(TaskContext ctx) {
+		if (this.equipped) {
+			return;
+		}
+		Vec3 center = Vec3.atCenterOf(this.target);
+		if (ctx.player().getEyePosition().distanceTo(center) > EQUIP_DISTANCE) {
+			return;
+		}
+		int slot = InventoryUtil.findScaffoldSlot(ctx.player(), ctx.level());
+		if (slot < 0) {
+			return;
+		}
+		this.equipped = true;
+		if (slot != ctx.player().getInventory().getSelectedSlot()) {
+			InventoryUtil.select(ctx.player(), slot);
+		}
 	}
 
 	private boolean closeEnough(TaskContext ctx) {
@@ -96,7 +131,7 @@ public final class PlaceTask implements BotTask {
 	@Override
 	public void cancel(TaskContext ctx) {
 		if (this.placement != null) {
-			this.placement.cancel(ctx);
+			this.placement.cancel();
 			this.placement = null;
 		}
 		if (this.follower != null) {

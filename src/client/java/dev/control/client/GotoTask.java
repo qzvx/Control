@@ -1,6 +1,7 @@
 package dev.control.client;
 
 import dev.control.core.path.Goal;
+import dev.control.core.path.PathResult;
 import dev.control.core.path.PathSearch;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
@@ -8,24 +9,34 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 
 /**
- * Walks to an exact block position. Long trips are split into stages: each
- * stage asks the planner for any standable spot closer to the destination, so
- * the search can take a detour around a gap, a river, or a hill instead of
- * aiming at a fixed waypoint on the straight line. The player starts moving
- * after a small search and distant chunks load while walking. Once the
- * destination is loaded and close, the exact block becomes the goal.
+ * Walks to an exact block position with one persistent {@link PathFollower}.
+ *
+ * <p>Long trips are covered by chaining legs: while the follower is still
+ * finishing the current leg, the next leg is planned in the background from
+ * the current route's tail and appended to the same follower. The follower,
+ * its smoothed spline, steering state and camera are never rebuilt between
+ * legs, so there is no stop, re-aim, or heading snap at a leg boundary.
  */
 public final class GotoTask implements BotTask {
 	/** Horizontal distance within which the exact destination becomes the goal. */
 	private static final double EXACT_RADIUS = 16.0;
-	/** First stage advance; short so the first search finishes within a tick or two. */
+	/** First leg advance; short so the first search finishes within a tick or two. */
 	private static final double FIRST_STAGE = 16.0;
 	private static final double MIN_STAGE = 2.0;
 	private static final double MAX_STAGE = 128.0;
-	/** Keeps a failed stage search to a few ticks instead of stalling a walk. */
+	/** Keeps a leg search to a few ticks instead of stalling a walk. */
 	private static final int STAGE_MAX_NODES = 3_000;
+	/** Node expansions per tick for a background leg planned while walking. */
+	private static final int EXTENSION_EXPANSIONS_PER_TICK = 600;
+	/** Remaining moves on the current leg that trigger planning the next leg. */
+	private static final int EXTEND_WHEN_REMAINING = 5;
 	/** Give the client a few seconds to receive chunks before giving up. */
 	private static final int LOAD_WAIT_TICKS = 80;
+	/** Radius used when the exact cell itself cannot be reached. */
+	private static final double FALLBACK_RADIUS = 2.25;
+
+	private record Leg(Goal goal, PathSearch.Options options, boolean finalGoal, boolean fallback) {
+	}
 
 	private final int x;
 	private final int y;
@@ -36,10 +47,21 @@ public final class GotoTask implements BotTask {
 
 	private PathFollower follower;
 	private int reactionTicks = -1;
-	private boolean headingToDestination;
 	private double stageAdvance = FIRST_STAGE;
 	private int loadWaitTicks;
 	private String failure;
+
+	// Current follower leg.
+	private boolean finalLeg;
+	private boolean fallbackLeg;
+
+	// Background leg planning.
+	private PathSearch extension;
+	private boolean extensionFinal;
+	private boolean extensionFallback;
+	private int extensionAttempts;
+	private boolean exactFailed;
+	private int legFailures;
 
 	public GotoTask(int x, int y, int z) {
 		this.x = x;
@@ -56,82 +78,191 @@ public final class GotoTask implements BotTask {
 			this.reactionTicks--;
 			return TaskStatus.RUNNING;
 		}
+		ClientLevel level = ctx.level();
+		LocalPlayer player = ctx.player();
 
-		// A finished stage chains straight into the next one inside the same
-		// tick, so held movement keys are never released between stages.
-		for (int attempt = 0; attempt < 4; attempt++) {
-			ClientLevel level = ctx.level();
-			LocalPlayer player = ctx.player();
+		// Advance a background leg search. The follower keeps walking its
+		// current leg while this runs.
+		if (this.extension != null) {
+			this.extension.step(EXTENSION_EXPANSIONS_PER_TICK);
+			if (this.extension.isDone()) {
+				TaskStatus done = finishExtension();
+				if (done != null) {
+					return done;
+				}
+			}
+		}
+
+		if (this.follower == null) {
 			BlockPos feet = player.blockPosition();
-
-			if (this.follower != null && this.headingToDestination && !chunkLoaded(level, this.x, this.z)) {
-				this.follower.cancel(ctx);
-				this.follower = null;
-			}
-
-			if (this.follower == null) {
-				boolean destinationLoaded = chunkLoaded(level, this.x, this.z);
-				double remaining = horizontal(feet.getX() - this.x, feet.getZ() - this.z);
-				Goal goal;
-				if (destinationLoaded && remaining <= EXACT_RADIUS) {
-					this.headingToDestination = true;
-					goal = Goal.exact(this.x, this.y, this.z);
-				} else {
-					double advance = this.stageAdvance;
-					if (destinationLoaded) {
-						// Keep stage goals at least one exact-radius out, so
-						// they never turn into a column-wide search for the target.
-						advance = Math.min(advance, Math.max(1.0, remaining - EXACT_RADIUS));
-					} else {
-						advance = loadedAdvance(level, player.getX(), player.getZ(),
-								this.x + 0.5, this.z + 0.5, advance);
-						advance = Math.min(advance, Math.max(0.0, remaining - 1.0));
-					}
-					if (advance <= 0.0) {
-						if (++this.loadWaitTicks > LOAD_WAIT_TICKS) {
-							this.failure = "no loaded chunks toward the destination";
-							return TaskStatus.FAILED;
-						}
-						return TaskStatus.RUNNING;
-					}
-					this.loadWaitTicks = 0;
-					double radius = Math.max(0.0, remaining - advance);
-					this.headingToDestination = false;
-					goal = Goal.horizontalWithin(this.x, this.z, radius);
+			Leg leg = chooseLeg(level, feet);
+			if (leg == null) {
+				if (++this.loadWaitTicks > LOAD_WAIT_TICKS) {
+					this.failure = "no loaded chunks toward the destination";
+					return TaskStatus.FAILED;
 				}
-				ClientPathWorld world = new ClientPathWorld(level, player);
-				this.follower = new PathFollower(world, goal,
-						this.headingToDestination ? this.options : this.stageOptions);
-				this.follower.start(feet);
+				return TaskStatus.RUNNING;
 			}
+			this.loadWaitTicks = 0;
+			ClientPathWorld world = new ClientPathWorld(level, player);
+			this.follower = new PathFollower(world, leg.goal(), leg.options());
+			this.finalLeg = leg.finalGoal();
+			this.fallbackLeg = leg.fallback();
+			this.follower.start(feet);
+			this.legFailures = 0;
+		}
 
-			PathFollower.Result result = this.follower.tick(ctx);
-			if (result == PathFollower.Result.ARRIVED) {
-				if (this.headingToDestination) {
-					return TaskStatus.DONE;
-				}
-				growStage(this.follower.lastExpanded());
-				this.follower = null;
-				continue;
+		PathFollower.Result result = this.follower.tick(ctx);
+		if (result == PathFollower.Result.ARRIVED) {
+			if (this.finalLeg) {
+				return TaskStatus.DONE;
 			}
-			if (result == PathFollower.Result.FAILED) {
-				String why = this.follower.failure();
-				this.follower = null;
-				if (!this.headingToDestination && this.stageAdvance > MIN_STAGE) {
-					// The stage may span terrain with no route through it inside
-					// the search budget. Pull the next advance closer and retry.
-					this.stageAdvance = Math.max(MIN_STAGE, this.stageAdvance * 0.5);
-					continue;
+			if (this.extension == null) {
+				startExtension(level, player, player.blockPosition(), true);
+				if (this.extension == null && ++this.loadWaitTicks > LOAD_WAIT_TICKS) {
+					this.failure = "no loaded chunks toward the destination";
+					return TaskStatus.FAILED;
+				}
+			}
+			this.follower.holdAim(ctx);
+			return TaskStatus.RUNNING;
+		}
+		if (result == PathFollower.Result.FAILED) {
+			String why = this.follower.failure();
+			this.follower = null;
+			this.extension = null;
+			if (this.finalLeg) {
+				if (!this.exactFailed && !this.fallbackLeg) {
+					// The exact cell is not reachable; accept the nearest
+					// standable spot around it instead of failing outright.
+					this.exactFailed = true;
+					return TaskStatus.RUNNING;
 				}
 				this.failure = why;
 				return TaskStatus.FAILED;
 			}
-			return TaskStatus.RUNNING;
+			if (this.fallbackLeg) {
+				this.failure = why;
+				return TaskStatus.FAILED;
+			}
+			if (this.stageAdvance > MIN_STAGE && ++this.legFailures < 8) {
+				// The leg may span terrain with no route through it inside the
+				// search budget. Pull the next leg closer and retry.
+				this.stageAdvance = Math.max(MIN_STAGE, this.stageAdvance * 0.5);
+				return TaskStatus.RUNNING;
+			}
+			this.failure = why;
+			return TaskStatus.FAILED;
+		}
+
+		// Prefetch the next leg from the current route's tail before the
+		// follower runs out of path.
+		if (!this.finalLeg && this.extension == null && this.follower.hasPath()
+				&& this.follower.remainingMoves() <= EXTEND_WHEN_REMAINING) {
+			BlockPos tail = this.follower.tail();
+			if (tail != null) {
+				startExtension(level, player, tail, false);
+			}
 		}
 		return TaskStatus.RUNNING;
 	}
 
-	/** Grows the next stage while searches stay cheap and shrinks it when they get expensive. */
+	/**
+	 * Chooses the goal for a leg starting at {@code from}, or null when no
+	 * loaded chunks extend far enough toward the destination to make progress.
+	 */
+	private Leg chooseLeg(ClientLevel level, BlockPos from) {
+		boolean destinationLoaded = chunkLoaded(level, this.x, this.z);
+		double remaining = horizontal(from.getX() - this.x, from.getZ() - this.z);
+		if (destinationLoaded && remaining <= EXACT_RADIUS) {
+			if (!this.exactFailed) {
+				return new Leg(Goal.exact(this.x, this.y, this.z), this.options, true, false);
+			}
+			return new Leg(Goal.within(this.x, this.y, this.z, FALLBACK_RADIUS), this.options, true, true);
+		}
+		double advance = this.stageAdvance;
+		if (destinationLoaded) {
+			// Keep leg goals at least one exact-radius out, so they never turn
+			// into a column-wide search for the target.
+			advance = Math.min(advance, Math.max(1.0, remaining - EXACT_RADIUS));
+		} else {
+			advance = loadedAdvance(level, from.getX() + 0.5, from.getZ() + 0.5,
+					this.x + 0.5, this.z + 0.5, advance);
+			advance = Math.min(advance, Math.max(0.0, remaining - 1.0));
+		}
+		if (advance <= 0.0) {
+			return null;
+		}
+		double radius = Math.max(0.0, remaining - advance);
+		return new Leg(Goal.horizontalWithin(this.x, this.z, radius), this.stageOptions, false, false);
+	}
+
+	private void startExtension(ClientLevel level, LocalPlayer player, BlockPos from, boolean afterArrival) {
+		Leg leg = chooseLeg(level, from);
+		if (leg == null) {
+			return;
+		}
+		this.extension = new PathSearch(new ClientPathWorld(level, player), from.getX(), from.getY(),
+				from.getZ(), leg.goal(), leg.options());
+		this.extensionFinal = leg.finalGoal();
+		this.extensionFallback = leg.fallback();
+		if (afterArrival) {
+			this.loadWaitTicks = 0;
+		}
+	}
+
+	/**
+	 * Applies a finished background leg. Returns a terminal status when the
+	 * task is done or failed, otherwise null to keep running.
+	 */
+	private TaskStatus finishExtension() {
+		PathSearch search = this.extension;
+		this.extension = null;
+		PathResult result = search.result();
+		this.extensionAttempts++;
+		if (!result.found()) {
+			if (this.extensionFinal) {
+				if (!this.exactFailed && !this.extensionFallback && this.extensionAttempts < 6) {
+					this.exactFailed = true;
+					return null;
+				}
+				this.failure = "no path (" + result.reason() + ")";
+				return TaskStatus.FAILED;
+			}
+			if (this.stageAdvance > MIN_STAGE) {
+				this.stageAdvance = Math.max(MIN_STAGE, this.stageAdvance * 0.5);
+				return null;
+			}
+			if (this.extensionAttempts < 6) {
+				return null;
+			}
+			this.failure = "no path (" + result.reason() + ")";
+			return TaskStatus.FAILED;
+		}
+		if (result.moves().isEmpty()) {
+			if (this.extensionFinal) {
+				// The route's tail already satisfies the final goal; the
+				// follower arrives on its own after the last appended move.
+				this.finalLeg = true;
+				this.fallbackLeg = this.extensionFallback;
+				return null;
+			}
+			// Already inside the leg's ring: widen the next leg and retry.
+			this.stageAdvance = Math.min(MAX_STAGE, this.stageAdvance * 2.0);
+			return null;
+		}
+		this.extensionAttempts = 0;
+		this.legFailures = 0;
+		growStage(result.expandedNodes());
+		if (this.extensionFinal) {
+			this.finalLeg = true;
+			this.fallbackLeg = this.extensionFallback;
+		}
+		this.follower.appendPath(result.moves());
+		return null;
+	}
+
+	/** Grows the next leg while searches stay cheap and shrinks it when they get expensive. */
 	private void growStage(int expanded) {
 		if (expanded <= 600) {
 			this.stageAdvance = Math.min(MAX_STAGE, this.stageAdvance * 2.0);
@@ -206,6 +337,7 @@ public final class GotoTask implements BotTask {
 
 	@Override
 	public void cancel(TaskContext ctx) {
+		this.extension = null;
 		if (this.follower != null) {
 			this.follower.cancel(ctx);
 			this.follower = null;
@@ -216,12 +348,10 @@ public final class GotoTask implements BotTask {
 	public String describe() {
 		String target = this.x + " " + this.y + " " + this.z;
 		if (this.follower == null) {
-			return "goto " + target + (this.headingToDestination ? "" : " (advancing)");
+			return "goto " + target;
 		}
-		if (!this.headingToDestination) {
-			return "goto " + target + " (advancing: " + this.follower.detail() + ")";
-		}
-		return "goto " + target + " (" + this.follower.detail() + ")";
+		String phase = this.finalLeg ? "" : (this.extension != null ? " (advancing, planning)" : " (advancing)");
+		return "goto " + target + phase + ": " + this.follower.detail();
 	}
 
 	@Override

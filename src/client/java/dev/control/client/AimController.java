@@ -25,7 +25,7 @@ public final class AimController {
 	private final AbcurvesBackend abcurves;
 
 	private InternalAimModel internal;
-	private double internalSensitivity;
+	private double internalSensitivity = Double.NaN;
 
 	private boolean requested;
 	private boolean active;
@@ -33,8 +33,7 @@ public final class AimController {
 	private float targetYaw;
 	private float targetPitch;
 	private int quietTicks;
-	private int activeTicks;
-	private InternalAimModel.Counts lastCounts = InternalAimModel.Counts.ZERO;
+	private long lastStepNanos;
 	private long steps;
 	private long sidecarSteps;
 	private long internalSteps;
@@ -46,7 +45,6 @@ public final class AimController {
 		this.abcurves = new AbcurvesBackend(configDir, modVersion);
 		// Client entrypoints run before Minecraft.options exists, so the
 		// internal model is created lazily once a task first asks for aim.
-		this.internalSensitivity = Double.NaN;
 		this.abcurves.startWarmup();
 	}
 
@@ -65,8 +63,8 @@ public final class AimController {
 			this.requested = true;
 			if (!this.active || this.mc.player == null) {
 				this.active = true;
-				this.activeTicks = 0;
 				this.quietTicks = 0;
+				this.lastStepNanos = System.nanoTime();
 				LocalPlayer player = this.mc.player;
 				float actualYaw = player == null ? 0.0f : player.getYRot();
 				float actualPitch = player == null ? 0.0f : player.getXRot();
@@ -116,13 +114,15 @@ public final class AimController {
 		if (!this.requested || this.mc.player == null || !this.active) {
 			this.active = false;
 			this.quietTicks = 0;
-			this.lastCounts = InternalAimModel.Counts.ZERO;
 			return;
 		}
+		long nowNanos = System.nanoTime();
+		long elapsedMicros = (nowNanos - this.lastStepNanos) / 1_000L;
+		this.lastStepNanos = nowNanos;
 		InternalAimModel.Counts counts;
 		if (this.sidecarMode) {
 			try {
-				counts = this.abcurves.step(this.targetYaw, this.targetPitch);
+				counts = this.abcurves.step(this.targetYaw, this.targetPitch, elapsedMicros);
 				this.sidecarSteps++;
 			} catch (IOException e) {
 				fallback(e.getMessage() == null ? "sidecar error" : e.getMessage());
@@ -131,11 +131,6 @@ public final class AimController {
 		} else {
 			counts = internalStep(this.targetYaw, this.targetPitch);
 		}
-		if (counts == null) {
-			counts = InternalAimModel.Counts.ZERO;
-		}
-		this.lastCounts = counts;
-		this.activeTicks++;
 		this.steps++;
 		if (counts.dx() != 0 || counts.dy() != 0) {
 			double scale = Sensitivity.turnScale(sensitivity());
@@ -152,7 +147,7 @@ public final class AimController {
 		if (!ensureInternal(sensitivity()) && player != null) {
 			this.internal.reset(player.getYRot(), player.getXRot());
 		}
-		this.internal.setTarget(yaw, pitch, true);
+		this.internal.setTarget(yaw, pitch);
 		this.internalSteps++;
 		return this.internal.step();
 	}
@@ -161,8 +156,8 @@ public final class AimController {
 		if (this.internal != null && Math.abs(this.internalSensitivity - sens) <= 1.0e-9) {
 			return true;
 		}
-		this.internalSensitivity = Sensitivity.degreesPerCount(sens);
-		this.internal = new InternalAimModel(this.internalSensitivity, timing.random().nextLong());
+		this.internalSensitivity = sens;
+		this.internal = new InternalAimModel(Sensitivity.degreesPerCount(sens), timing.random().nextLong());
 		return false;
 	}
 
@@ -186,28 +181,11 @@ public final class AimController {
 		this.requested = false;
 		this.active = false;
 		this.quietTicks = 0;
-		this.lastCounts = InternalAimModel.Counts.ZERO;
 	}
 
 	/** True when the model produced no mouse counts for at least two ticks. */
 	public boolean isQuiet() {
 		return this.active && this.quietTicks >= 2;
-	}
-
-	public boolean isActive() {
-		return this.active;
-	}
-
-	public int quietTicks() {
-		return this.quietTicks;
-	}
-
-	public InternalAimModel.Counts lastCounts() {
-		return this.lastCounts;
-	}
-
-	public int activeTicks() {
-		return this.activeTicks;
 	}
 
 	public AbcurvesBackend abcurves() {

@@ -5,7 +5,7 @@
 	"name": "Control",
 	"description": "Client-side pathfinding, mining and building automation with a human input layer.",
 	"authors": [
-		"control"
+		"qzvx"
 	],
 	"license": "LGPL-3.0-or-later",
 	"environment": "client",

@@ -10,12 +10,4 @@ public record PathResult(boolean found, List<PathMove> moves, int expandedNodes,
 	public static PathResult failure(int expandedNodes, String reason) {
 		return new PathResult(false, List.of(), expandedNodes, reason);
 	}
-
-	public double cost() {
-		double total = 0.0;
-		for (PathMove move : moves) {
-			total += move.cost();
-		}
-		return total;
-	}
 }

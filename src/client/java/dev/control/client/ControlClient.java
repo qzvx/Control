@@ -10,8 +10,6 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.loader.api.FabricLoader;
 
 public final class ControlClient implements ClientModInitializer {
-	private ControlController controller;
-
 	@Override
 	public void onInitializeClient() {
 		FabricLoader loader = FabricLoader.getInstance();
@@ -20,11 +18,11 @@ public final class ControlClient implements ClientModInitializer {
 				.map(container -> container.getMetadata().getVersion().getFriendlyString())
 				.orElse("dev");
 		long seed = System.nanoTime() ^ ThreadLocalRandom.current().nextLong();
-		ControlController instance = new ControlController(configDir, version, new HumanTiming(seed));
-		this.controller = instance;
+		ControlController controller = new ControlController(configDir, version, new HumanTiming(seed));
 
-		ClientTickEvents.START_CLIENT_TICK.register(instance::onStartTick);
-		ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> ControlCommands.register(dispatcher, instance));
-		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> instance.shutdown());
+		ClientTickEvents.START_CLIENT_TICK.register(controller::onStartTick);
+		ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+				ControlCommands.register(dispatcher, controller));
+		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> controller.shutdown());
 	}
 }

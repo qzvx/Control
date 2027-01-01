@@ -10,13 +10,20 @@ import net.minecraft.world.phys.BlockHitResult;
 
 /**
  * Breaks one block position: picks the best hotbar tool, waits out a tool
- * swap, aims at a sampled point on a visible face until the dwell gate opens,
- * then holds the vanilla attack key while the crosshair stays on the block.
- * Block breaking runs through the ordinary keybind path, so start, continue,
- * swing, and abort packets keep their vanilla order.
+ * swap, aims at a point on the face nearest the current view, waits only a
+ * short dwell before the first click, then holds the vanilla attack key while
+ * the crosshair stays on the block.
+ *
+ * <p>Once breaking has started the camera keeps aiming at the same sampled
+ * point. A brief loss of the crosshair (one or two ticks of aim residual or a
+ * shove) does not release attack; only a sustained miss does. When a retry is
+ * needed the same point is reused with a much shorter dwell, so the server does
+ * not see a start/abort/start flicker.
  */
 public final class MiningAction {
 	public enum Status { RUNNING, DONE, FAILED }
+
+	private static final int MAX_REACQUIRE = 4;
 
 	private final BlockPos target;
 	private final InteractionGate gate = new InteractionGate();
@@ -25,6 +32,10 @@ public final class MiningAction {
 	private int toolWait;
 	private int holdTicks;
 	private int holdLimit;
+	private int offTargetTicks;
+	private int graceTicks;
+	private int startAttempts;
+	private int pauseTicks;
 	private String failure;
 
 	public MiningAction(BlockPos target) {
@@ -54,6 +65,11 @@ public final class MiningAction {
 			return Status.FAILED;
 		}
 
+		if (this.pauseTicks > 0) {
+			this.pauseTicks--;
+			return Status.RUNNING;
+		}
+
 		if (!this.started) {
 			if (this.toolWait > 0) {
 				this.toolWait--;
@@ -71,12 +87,34 @@ public final class MiningAction {
 				return Status.RUNNING;
 			}
 			if (this.sample == null) {
-				this.sample = AimPoints.sampleBlock(level, player, this.target, ctx.timing, InteractionUtil.reach(player));
+				// Choose the face and point nearest the current view so the
+				// camera turns as little as possible from where it already is.
+				this.sample = AimPoints.sampleBlock(level, player, this.target, ctx.timing,
+						InteractionUtil.reach(player));
 				if (this.sample == null) {
+					if (this.startAttempts < 2) {
+						// One more look after a short beat in case the angle
+						// was momentarily blocked.
+						this.startAttempts++;
+						this.pauseTicks = ctx.timing.reaimPauseTicks();
+						return Status.RUNNING;
+					}
 					this.failure = "no visible face on " + format(this.target);
 					return Status.FAILED;
 				}
-				this.gate.arm(ctx.timing.dwellTicks());
+				this.startAttempts = 0;
+				// Only the very first click needs a full settle and quiet
+				// cursor; a re-acquire after a shove is much faster.
+				if (this.holdTicks == 0) {
+					this.gate.arm(ctx.timing.dwellTicks());
+				} else {
+					this.gate.arm(ctx.timing.range(1, 2));
+				}
+				this.graceTicks = ctx.timing.range(2, 3);
+			} else if (!this.gate.isArmed()) {
+				// Reusing the same point after a release: short dwell only.
+				this.gate.arm(this.holdTicks == 0 ? ctx.timing.dwellTicks() : ctx.timing.range(1, 2));
+				this.graceTicks = ctx.timing.range(2, 3);
 			}
 			ctx.aim.request(this.sample.yaw(), this.sample.pitch());
 			BlockHitResult hit = InteractionUtil.viewHit(level, player);
@@ -86,17 +124,20 @@ public final class MiningAction {
 						state.getDestroySpeed(level, this.target));
 				this.holdLimit = (int) Math.min(1200.0, Math.max(80.0, expected * 2.5 + 60.0));
 				this.holdTicks = 0;
+				this.offTargetTicks = 0;
 				this.started = true;
 				this.gate.disarm();
 			}
 			return Status.RUNNING;
 		}
 
-		// Started: keep the sampled aim point and hold attack only while the
-		// crosshair is still on the target block and the window can take input.
+		// Started: keep the same sampled point and hold attack through brief
+		// off-target ticks instead of releasing the key on a single miss.
 		ctx.aim.request(this.sample.yaw(), this.sample.pitch());
 		BlockHitResult hit = InteractionUtil.viewHit(level, player);
-		if (InteractionUtil.hitsBlock(hit, this.target) && ctx.mc.mouseHandler.isMouseGrabbed()) {
+		boolean onTarget = InteractionUtil.hitsBlock(hit, this.target);
+		if (onTarget && ctx.mc.mouseHandler.isMouseGrabbed()) {
+			this.offTargetTicks = 0;
 			ctx.keys.attack(true);
 			this.holdTicks++;
 			if (this.holdTicks > this.holdLimit) {
@@ -106,11 +147,22 @@ public final class MiningAction {
 				return Status.FAILED;
 			}
 		} else {
-			// The vanilla keybind path aborts the break when the key is up next
-			// tick, so go back to aiming and dwell again.
+			this.offTargetTicks++;
+			if (this.offTargetTicks <= this.graceTicks && ctx.mc.mouseHandler.isMouseGrabbed()) {
+				// Keep the key down across the grace window: the crosshair is
+				// still settling and releasing here would abort the break.
+				ctx.keys.attack(true);
+				return Status.RUNNING;
+			}
+			// Sustained miss: release attack and re-acquire on the same point,
+			// dropping it after MAX_REACQUIRE misses so a fresh sample is picked.
 			this.started = false;
-			this.sample = null;
 			this.gate.disarm();
+			this.offTargetTicks = 0;
+			if (++this.startAttempts >= MAX_REACQUIRE) {
+				this.sample = null;
+				this.startAttempts = 0;
+			}
 		}
 		return Status.RUNNING;
 	}
@@ -118,6 +170,7 @@ public final class MiningAction {
 	public void cancel(TaskContext ctx) {
 		this.started = false;
 		this.gate.disarm();
+		ctx.keys.attack(false);
 	}
 
 	private static String format(BlockPos pos) {

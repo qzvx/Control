@@ -1,5 +1,6 @@
 package dev.control.client;
 
+import dev.control.core.human.GazeLayer;
 import dev.control.core.human.LookMath;
 import dev.control.core.path.BlockTarget;
 import dev.control.core.path.Goal;
@@ -7,6 +8,8 @@ import dev.control.core.path.MoveType;
 import dev.control.core.path.PathMove;
 import dev.control.core.path.PathResult;
 import dev.control.core.path.PathSearch;
+import dev.control.core.path.PathSmoother;
+import dev.control.core.path.PathSpline;
 import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -14,79 +17,140 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 
 /**
- * Follows a planned list of block moves on the client. The search itself is
- * incremental (a bounded number of node expansions per tick).
+ * Follows a planned list of block moves on the client.
  *
- * <p>Movement works the way a player walks a route: the forward key stays
- * down and the mouse turns the camera toward the direction of travel. The
- * heading target is refreshed only when the route turns or the player drifts
- * off course, then held steady so the camera rests between corrections instead
- * of tracing the path every tick. Step-ups become jumps, drops are run off the
- * edge, and deep water is crossed by holding jump to swim at the surface.
+ * <p>The planner's cell centers are first pulled taut into straight
+ * segments by {@link PathSmoother}, then rounded into a {@link PathSpline}.
+ * Steering is pure pursuit toward a point a little ahead on the curve, but
+ * heading targets are committed in short sampled bursts rather than tracked
+ * by a servo every tick, and strafing trims residual error through bends.
+ * Waypoint progress is read from the projection onto the spline, so cutting
+ * rounded corners or landing past a step does not look like leaving the path.
+ *
+ * <p>When the player is knocked slightly off the route the controller simply
+ * steers back; a fresh search only starts when the player is far off the
+ * corridor, blocked for a while, or the next move became invalid. Searches
+ * keep the camera alive and never reset the gaze state.
  */
 public final class PathFollower {
 	public enum Result { RUNNING, ARRIVED, FAILED }
 
 	private static final int EXPANSIONS_PER_TICK = 500;
-	private static final int MAX_REPLANS = 8;
-	private static final int MAX_MOVE_TICKS = 240;
-	private static final int MAX_STUCK_TICKS = 20;
+	private static final int MAX_REPLANS = 40;
 
-	/** Distance along the route used to pick the steering bearing. */
-	private static final double HEADING_LOOKAHEAD = 2.4;
-	/** Distance along the route used to read the upcoming slope. */
-	private static final double PITCH_LOOKAHEAD = 5.0;
-	/** Heading error that triggers a normal correction once the hold expires. */
-	private static final double HEADING_DEADBAND = 4.5;
-	/** Larger route turns are followed without waiting for the hold. */
-	private static final double HEADING_TURN = 22.0;
-	private static final double PITCH_DEADBAND = 3.0;
-	private static final double PITCH_TURN = 9.0;
-	/** Slight downward rest angle; slopes tilt it up or down. */
-	private static final float BASE_PITCH = 4.0f;
-	private static final double MIN_PITCH = -28.0;
-	private static final double MAX_PITCH = 32.0;
+	/** Base lookahead distance plus a speed term, in blocks. */
+	private static final double LOOKAHEAD_BASE = 2.25;
+	private static final double LOOKAHEAD_SPEED = 0.5;
+	private static final double LOOKAHEAD_MIN = 2.3;
+	private static final double LOOKAHEAD_MAX = 4.5;
 
-	/** Camera yaw error at which movement keys stop pointing along the route. */
-	private static final double FORWARD_ERROR = 24.0;
-	private static final double STRAFE_FORWARD_ERROR = 68.0;
-	private static final double STRAFE_ERROR = 112.0;
-	/** Yaw error above which sprinting pauses while turning. */
-	private static final double SPRINT_ERROR = 20.0;
+	/** Heading corrections are committed in held bursts instead of servo tracking. */
+	private static final double STEER_IMMEDIATE = 18.0;
+	/**
+	 * If the camera has not gone quiet a few ticks after a hold expires, commit
+	 * the pending heading anyway: a long tail of tiny model corrections must
+	 * never freeze steering on a stale bearing.
+	 */
+	private static final int STEER_OVERDUE_TICKS = 6;
+	/** Slightly narrower than the player so sight lines work while touching a wall. */
+	private static final double LOS_FOOT = 0.295;
+	/** Step-up jumps only launch once the player is lined up with the target cell. */
+	private static final double STEP_ALIGN_LATERAL = 0.17;
 
-	/** Distance to a step-up target at which a jump starts. */
-	private static final double JUMP_DISTANCE = 1.35;
-	/** Distance at which a stop against a step still triggers a jump. */
-	private static final double JUMP_RECOVER_DISTANCE = 1.05;
+	/** Smooth pitch lookahead distance, in blocks. */
+	private static final double PITCH_LOOKAHEAD = 9.0;
+	private static final double BASE_PITCH = 1.5;
+	private static final double MIN_PITCH = -24.0;
+	private static final double MAX_PITCH = 30.0;
+	/** Pitch error that forces an early heading commit (terrain change). */
+	private static final double PITCH_IMMEDIATE = 3.0;
+
+	/** Corner radius used to round planner cell corners, in blocks. */
+	private static final double CORNER_RADIUS = 0.72;
+
+	/** Yaw error at which the forward key is released so the camera can turn first. */
+	private static final double FORWARD_ERROR = 85.0;
+	/** Residual yaw error where strafing trims the arc, with release hysteresis. */
+	private static final double STRAFE_ENGAGE = 12.0;
+	private static final double STRAFE_RELEASE = 5.5;
+	private static final double STRAFE_MAX = 60.0;
+
+	/** Sector of the route ahead that must be straight and clear to sprint. */
+	private static final double SPRINT_LOOKAHEAD = 9.0;
+
+	/** Distance at which the stuck recovery escalates to a local replan. */
+	private static final int STUCK_TRIGGER_TICKS = 11;
+	/** Consumed moves to keep before compacting the route (bounds spline rebuild cost). */
+	private static final int PATH_COMPACT_THRESHOLD = 48;
+	/** Colliding ticks while pressing forward on a step-up before replanning. */
+	private static final int ASCEND_BLOCKED_LIMIT = 5;
 
 	private final ClientPathWorld world;
 	private final Goal goal;
 	private final PathSearch.Options options;
 
 	private PathSearch search;
-	private List<PathMove> path = List.of();
+	private final List<PathMove> path = new ArrayList<>();
 	private int index;
 	private String failure;
 	private String replanReason = "";
 	private int replans;
-	private int lastExpanded;
 	private boolean needReplan;
 
 	private int afterBreakPause;
 	private int moveTicks;
-	private int stuckTicks;
-	private double anchorX = Double.NaN;
-	private double anchorZ;
 	private int breakMoveIndex = -1;
 	private final List<BlockTarget> pendingBreaks = new ArrayList<>();
 	private MiningAction mining;
 	private PillarHelper pillar;
 
-	/** Held camera target, refreshed only when the route changes or drifts. */
-	private float headingYaw;
-	private float headingPitch;
-	private boolean headingReady;
-	private int headingHold;
+	// Smoothed route and monotonic progress along it.
+	private PathSpline spline = PathSpline.EMPTY;
+	private double progress;
+	private double[] moveS = new double[0];
+
+	// Steering, gaze and gait state that survives replans.
+	private GazeLayer gaze;
+	private boolean profileReady;
+	private double sprintPreference = 0.65;
+	private boolean sprintLatched;
+	private boolean sprintEligibleBefore;
+	private int sprintRunTicks;
+	private int sprintRestTicks;
+	private boolean steerReady;
+	private double steerYaw;
+	private double steerPitch;
+	private int steerHold;
+	private int strafeDir;
+	private float lastYaw;
+	private float lastPitch;
+	private boolean hasAim;
+	private int relaxTimer;
+	private int relaxTicks;
+	private boolean lastForwardHeld;
+	private int jumpMoveIndex = -1;
+	private double jumpTriggerOffset = 1.0;
+	private int flatJumpTimer;
+	// Interaction point the gaze shifts to during the final blocks of approach.
+	private double[] focusPoint;
+
+	// Progress based stuck recovery.
+	private double stuckProgressAnchor;
+	private int stuckTicks;
+	private int recoveryTicks;
+	private int recoveryAttempts;
+	private int ascendBlockedTicks;
+
+	// Repeated replans from the same spot trigger a short physical escape
+	// instead of searching again from the same cell and freezing in place.
+	private double replanSpotX;
+	private double replanSpotY;
+	private double replanSpotZ;
+	private boolean hasReplanSpot;
+	private int replanStreak;
+	private int replanWindow;
+	private int escapeTicks;
+	private int escapeSide;
 
 	public PathFollower(ClientPathWorld world, Goal goal, PathSearch.Options options) {
 		this.world = world;
@@ -97,62 +161,202 @@ public final class PathFollower {
 	public void start(BlockPos feet) {
 		this.replans = 0;
 		this.failure = null;
-		this.lastExpanded = 0;
 		this.needReplan = false;
 		this.mining = null;
 		this.pillar = null;
+		this.gaze = null;
+		this.profileReady = false;
+		this.sprintLatched = false;
+		this.sprintEligibleBefore = false;
+		this.sprintRunTicks = 0;
+		this.sprintRestTicks = 0;
+		this.steerReady = false;
+		this.steerHold = 0;
+		this.strafeDir = 0;
+		this.hasAim = false;
+		this.relaxTicks = 0;
+		this.jumpMoveIndex = -1;
+		this.flatJumpTimer = 0;
+		this.lastForwardHeld = false;
+		this.recoveryTicks = 0;
+		this.recoveryAttempts = 0;
+		this.hasReplanSpot = false;
+		this.replanStreak = 0;
+		this.replanWindow = 0;
+		this.escapeTicks = 0;
 		beginSearch(feet);
+	}
+
+	/** The cell at the end of the current route, or null when the path is empty. */
+	public BlockPos tail() {
+		if (this.path.isEmpty()) {
+			return null;
+		}
+		PathMove last = this.path.get(this.path.size() - 1);
+		return new BlockPos(last.toX(), last.toY(), last.toZ());
+	}
+
+	public int remainingMoves() {
+		return Math.max(0, this.path.size() - this.index);
+	}
+
+	public boolean hasPath() {
+		return !this.path.isEmpty();
+	}
+
+	/**
+	 * Shifts the gaze toward an interaction target during the last few blocks
+	 * of approach, so the camera is already settling on the block or support
+	 * face when the interaction starts instead of snapping after a full stop.
+	 */
+	public void setFocus(double x, double y, double z) {
+		this.focusPoint = new double[] {x, y, z};
+	}
+
+	/** Appends an extension route without disturbing progress or gaze. */
+	public void appendPath(List<PathMove> extension) {
+		if (extension == null || extension.isEmpty()) {
+			return;
+		}
+		if (this.path.isEmpty()) {
+			this.progress = 0.0;
+			this.index = 0;
+		}
+		this.path.addAll(extension);
+		rebuildSpline();
+		if (this.index < this.path.size()) {
+			// A route that was waiting at its end continues seamlessly.
+			this.failure = null;
+		}
 	}
 
 	private void beginSearch(BlockPos feet) {
 		this.search = new PathSearch(this.world, feet.getX(), feet.getY(), feet.getZ(), this.goal, this.options);
-		this.path = List.of();
+		this.path.clear();
 		this.index = 0;
+		this.spline = PathSpline.EMPTY;
+		this.progress = 0.0;
+		this.moveS = new double[0];
 		this.afterBreakPause = 0;
 		this.moveTicks = 0;
 		this.breakMoveIndex = -1;
 		this.pendingBreaks.clear();
 		this.pillar = null;
-		this.anchorX = Double.NaN;
-		this.anchorZ = 0.0;
+		resetMoveTracking();
+		this.recoveryTicks = 0;
+		this.recoveryAttempts = 0;
 		this.stuckTicks = 0;
-		this.headingReady = false;
-		this.headingHold = 0;
+		this.stuckProgressAnchor = 0.0;
+		this.steerReady = false;
+		this.steerHold = 0;
 	}
 
 	private void resetMoveTracking() {
-		this.anchorX = Double.NaN;
-		this.anchorZ = 0.0;
-		this.stuckTicks = 0;
 		this.moveTicks = 0;
 		this.breakMoveIndex = -1;
 		this.pendingBreaks.clear();
 		this.afterBreakPause = 0;
+		this.ascendBlockedTicks = 0;
+	}
+
+	private void setPath(List<PathMove> moves) {
+		this.path.clear();
+		this.path.addAll(moves);
+		this.index = 0;
+		rebuildSpline();
+		this.progress = 0.0;
+	}
+
+	private void rebuildSpline() {
+		List<PathSpline.Vec> cells = PathSmoother.simplify(this.path, 0,
+				PathSmoother.DEFAULT_MAX_SKIP, this::walkableCell);
+		this.spline = cells.size() >= 2
+				? PathSpline.fromCells(cells, CORNER_RADIUS)
+				: PathSpline.EMPTY;
+		this.moveS = new double[this.path.size()];
+		if (this.spline.isEmpty()) {
+			return;
+		}
+		double cursor = 0.0;
+		// Each move destination is projected onto the simplified curve. The
+		// curve is shorter than the raw cell walk, so the window only needs
+		// to cover the local stretch between consecutive destinations.
+		double span = 3.0;
+		for (int i = 0; i < this.path.size(); i++) {
+			PathMove move = this.path.get(i);
+			double target = this.spline.project(move.toX() + 0.5, move.toZ() + 0.5,
+					cursor, Math.min(this.spline.length(), cursor + span));
+			if (target < cursor) {
+				target = cursor;
+			}
+			this.moveS[i] = target;
+			cursor = target;
+		}
+	}
+
+	private void syncProgress(LocalPlayer player) {
+		if (this.spline.isEmpty()) {
+			return;
+		}
+		double proj = this.spline.project(player.getX(), player.getZ(),
+				this.progress - 0.6, Math.min(this.spline.length(), this.progress + 2.6));
+		if (proj > this.progress) {
+			this.progress = Math.min(this.spline.length(), proj);
+		}
 	}
 
 	public Result tick(TaskContext ctx) {
 		LocalPlayer player = ctx.player();
+		if (!this.profileReady) {
+			this.profileReady = true;
+			if (this.gaze == null) {
+				this.gaze = new GazeLayer(ctx.timing.random().nextLong(), ctx.timing.driftScale());
+			}
+			this.sprintPreference = ctx.timing.sprintPreference();
+			this.relaxTimer = ctx.timing.walkRelaxIntervalTicks();
+		}
+		if (this.replanWindow > 0) {
+			this.replanWindow--;
+		}
+		if (this.escapeTicks > 0) {
+			this.escapeTicks--;
+			this.lastForwardHeld = false;
+			ctx.keys.forward(false);
+			ctx.keys.backward(true);
+			ctx.keys.left(this.escapeSide < 0);
+			ctx.keys.right(this.escapeSide > 0);
+			ctx.keys.jump(false);
+			ctx.keys.sprint(false);
+			keepAimAlive(ctx);
+			if (this.escapeTicks == 0) {
+				ctx.keys.backward(false);
+				ctx.keys.left(false);
+				ctx.keys.right(false);
+				this.needReplan = true;
+			}
+			return Result.RUNNING;
+		}
 		if (this.needReplan) {
 			if (!onFooting(player)) {
+				keepAimAlive(ctx);
 				return Result.RUNNING;
 			}
 			beginSearch(navCell(player));
 			this.needReplan = false;
 		}
 
-		if (!this.search.isDone()) {
+		if (this.search != null && !this.search.isDone()) {
 			this.search.step(EXPANSIONS_PER_TICK);
 			if (!this.search.isDone()) {
+				keepAimAlive(ctx);
 				return Result.RUNNING;
 			}
 			PathResult result = this.search.result();
-			this.lastExpanded = result.expandedNodes();
-			if (!result.found()) {
+				if (!result.found()) {
 				this.failure = "no path (" + result.reason() + ")";
 				return Result.FAILED;
 			}
-			this.path = result.moves();
-			this.index = 0;
+			setPath(result.moves());
 			resetMoveTracking();
 			this.pillar = null;
 			if (this.path.isEmpty()) {
@@ -167,6 +371,19 @@ public final class PathFollower {
 			}
 			PathMove move = this.path.get(this.index);
 			BlockPos feet = navCell(player);
+			boolean autoAdvance = canAutoAdvance(move);
+
+			// Progress based advancement: passing the projected point of the
+			// destination while grounded is enough, so rounded corners and
+			// slightly cut lines do not need an exact cell hit.
+			if (settled && autoAdvance && this.index < this.moveS.length
+					&& this.progress >= this.moveS[this.index] - 0.35) {
+				Result advanced = advance(ctx);
+				if (advanced == Result.ARRIVED) {
+					return Result.ARRIVED;
+				}
+				continue;
+			}
 			if (settled && !atDestination(feet, move)) {
 				int ahead = catchUpIndex(feet);
 				if (ahead > this.index) {
@@ -183,8 +400,7 @@ public final class PathFollower {
 				continue;
 			}
 
-			boolean atOrigin = feet.getX() == move.fromX() && feet.getY() == move.fromY() && feet.getZ() == move.fromZ();
-			if (!atOrigin && !offPathAllowed(player, move, feet)) {
+			if (!corridorOk(player, feet)) {
 				return requestReplan(ctx, "off path at " + format(feet));
 			}
 
@@ -201,6 +417,10 @@ public final class PathFollower {
 					return requestReplan(ctx, invalid);
 				}
 				this.afterBreakPause = 0;
+				if (!this.pendingBreaks.isEmpty()) {
+					this.lastForwardHeld = false;
+					ctx.keys.releaseMovement(ctx.mc);
+				}
 			}
 			if (this.afterBreakPause > 0) {
 				this.afterBreakPause--;
@@ -220,6 +440,8 @@ public final class PathFollower {
 					if (ctx.keys.isBusy()) {
 						return Result.RUNNING;
 					}
+					this.lastForwardHeld = false;
+					ctx.keys.releaseMovement(ctx.mc);
 					this.pillar = new PillarHelper(move.fromX(), move.fromY(), move.fromZ());
 				}
 				PillarHelper.Status status = this.pillar.tick(ctx);
@@ -242,6 +464,170 @@ public final class PathFollower {
 			return walk(ctx, move, player);
 		}
 		return Result.RUNNING;
+	}
+
+	private boolean canAutoAdvance(PathMove move) {
+		if (move.needsBreaks()) {
+			return false;
+		}
+		return switch (move.type()) {
+			case WALK, ASCEND, DESCEND -> true;
+			case MINE, PILLAR_UP, MINE_DOWN -> false;
+		};
+	}
+
+	/**
+	 * Keeps the camera alive for a task that is waiting on its own planning
+	 * while this follower has no path to follow.
+	 */
+	public void holdAim(TaskContext ctx) {
+		keepAimAlive(ctx);
+	}
+
+	/**
+	 * Keeps the camera at its last gaze target while a search runs, and keeps
+	 * walking in the last steered direction so a short replan does not read as
+	 * a full stop.
+	 */
+	private void keepAimAlive(TaskContext ctx) {
+		if (this.hasAim) {
+			ctx.aim.request(this.lastYaw, this.lastPitch);
+			if (this.lastForwardHeld) {
+				ctx.keys.forward(true);
+			}
+		} else if (this.gaze != null) {
+			LocalPlayer player = ctx.player();
+			double[] out = this.gaze.apply(player.getYRot(), player.getXRot(), false, false, 0.0, ctx.timing);
+			this.lastYaw = (float) out[0];
+			this.lastPitch = (float) out[1];
+			this.hasAim = true;
+			ctx.aim.request(this.lastYaw, this.lastPitch);
+		}
+	}
+
+	/**
+	 * Collapses a straight run of walk cells onto a single line segment only
+	 * when the whole player footprint fits on every sampled point. Used by
+	 * {@link PathSmoother} when the spline is rebuilt.
+	 */
+	private boolean walkableCell(int x, int y, int z) {
+		return this.world.isStandingSpot(x, y, z);
+	}
+
+	/**
+	 * Commits a new heading and pitch target in sampled bursts and then leaves
+	 * the aim target completely still while the hand rests. A new target is
+	 * committed when the hold expires, right away when the route bends far
+	 * enough that waiting would walk the wrong way, or when the player is
+	 * pressing into a wall while looking away from the visible route.
+	 * Interaction focus is tracked every tick so a click is never queued
+	 * behind a stale burst.
+	 */
+	private void pilotHeading(float desiredYaw, double desiredPitch, boolean precise,
+			double turnSoon, boolean retargetNow, TaskContext ctx) {
+		if (!this.steerReady) {
+			this.steerReady = true;
+			this.steerYaw = desiredYaw;
+			this.steerPitch = desiredPitch;
+			this.steerHold = ctx.timing.steerHoldTicks(turnSoon);
+			return;
+		}
+		double yawError = LookMath.delta((float) this.steerYaw, desiredYaw);
+		double pitchError = Math.abs(desiredPitch - this.steerPitch);
+		if (precise) {
+			this.steerYaw = desiredYaw;
+			this.steerPitch = desiredPitch;
+			this.steerHold = 1;
+			return;
+		}
+		this.steerHold--;
+		boolean urgent = Math.abs(yawError) >= STEER_IMMEDIATE || pitchError >= PITCH_IMMEDIATE;
+		boolean changed = Math.abs(yawError) > 0.05 || pitchError > 0.1;
+		// Give the previous burst a few ticks to settle, but never wait on the
+		// aim model's quiet flag indefinitely: its tiny correction tail would
+		// otherwise hold a stale bearing through a whole corner.
+		boolean due = this.steerHold <= -STEER_OVERDUE_TICKS
+				|| (this.steerHold <= 0 && ctx.aim.isQuiet());
+		boolean jammed = retargetNow && Math.abs(yawError) > 2.5;
+		if (urgent || jammed || (due && changed)) {
+			this.steerYaw = desiredYaw;
+			this.steerPitch = desiredPitch;
+			this.steerHold = ctx.timing.steerHoldTicks(turnSoon);
+		}
+	}
+
+	/**
+	 * True when the straight horizontal line from (px, pz) to (tx, tz) keeps
+	 * the player footprint on standable cells at level y.
+	 */
+	private boolean sightClear(double px, double pz, double tx, double tz, int y) {
+		return PathSmoother.lineClear(
+				new PathSpline.Vec(px, y, pz), new PathSpline.Vec(tx, y, tz),
+				this::walkableCell, LOS_FOOT);
+	}
+
+	/**
+	 * Farthest point up to {@code viewS} on the spline that can be reached
+	 * from the player's current position by a straight, footprint-clear line
+	 * on the current level. Around a corner this stops aiming at a point on
+	 * the far side of the obstacle; the target stays on the visible part of
+	 * the bend until the next leg opens up.
+	 */
+	private double[] visibleLookahead(LocalPlayer player, double px, double pz, double viewS) {
+		if (this.spline.isEmpty() || inWater(player)) {
+			return null;
+		}
+		int y = player.blockPosition().getY();
+		double length = this.spline.length();
+		double hiS = Math.min(length, viewS);
+		double loS = Math.min(hiS, this.progress + 0.35);
+		double[] far = visiblePoint(px, pz, y, hiS);
+		if (far != null) {
+			return far;
+		}
+		double[] near = visiblePoint(px, pz, y, loS);
+		if (near == null) {
+			return null;
+		}
+		// Visibility along a route is monotone in practice: binary search for
+		// the visible/invisible boundary instead of testing every sample.
+		for (int i = 0; i < 5 && hiS - loS > 0.2; i++) {
+			double mid = (loS + hiS) * 0.5;
+			double[] point = visiblePoint(px, pz, y, mid);
+			if (point != null) {
+				near = point;
+				loS = mid;
+			} else {
+				hiS = mid;
+			}
+		}
+		return near;
+	}
+
+	private double[] visiblePoint(double px, double pz, int y, double s) {
+		double[] point = this.spline.at(s);
+		if (Math.abs(point[1] - y) > 0.5) {
+			return null;
+		}
+		if (!sightClear(px, pz, point[0], point[2], y)) {
+			return null;
+		}
+		return point;
+	}
+
+	/** Perpendicular distance from the player to the source-to-destination step axis. */
+	private static double lateralToStep(double px, double pz, PathMove move) {
+		double ax = move.toX() - move.fromX();
+		double az = move.toZ() - move.fromZ();
+		double len = Math.hypot(ax, az);
+		if (len < 1.0e-6) {
+			return Math.hypot(px - (move.toX() + 0.5), pz - (move.toZ() + 0.5));
+		}
+		double ux = ax / len;
+		double uz = az / len;
+		double rx = px - (move.toX() + 0.5);
+		double rz = pz - (move.toZ() + 0.5);
+		return Math.abs(rx * uz - rz * ux);
 	}
 
 	/** Handles the mining action for pending obstacles; returns null while it owns the tick. */
@@ -272,237 +658,415 @@ public final class PathFollower {
 			this.pendingBreaks.remove(0);
 		}
 		resetMoveTracking();
-		this.afterBreakPause = ctx.timing.breakPauseTicks();
+		this.afterBreakPause = this.pendingBreaks.isEmpty()
+				? ctx.timing.breakPauseTicks() : ctx.timing.range(1, 3);
 		return null;
 	}
 
 	/**
-	 * Walks the current move with the forward key held and the mouse steering
-	 * toward the held heading. Strafing only fills in while the camera is still
-	 * catching up to a turn, so straight stretches are plain W movement.
+	 * Pure-pursuit walking: the forward key stays held and heading targets
+	 * point a little way ahead on the smoothed curve. The mouse target is
+	 * committed in bursts, straightaways are shortened by {@link PathSmoother},
+	 * sprint latches per straight stretch with occasional walk rests, and
+	 * jumps are triggered from speed-scaled distance with small jitter.
 	 */
 	private Result walk(TaskContext ctx, PathMove move, LocalPlayer player) {
 		this.moveTicks++;
-		if (this.moveTicks > MAX_MOVE_TICKS) {
-			return requestReplan(ctx, "move timed out");
+		if (move.type() == MoveType.MINE_DOWN && player.onGround()) {
+			return requestReplan(ctx, "mine down finished");
 		}
 		if (move.type() == MoveType.MINE_DOWN) {
+			ctx.keys.releaseMovement(ctx.mc);
 			return Result.RUNNING;
 		}
-		updateHeading(ctx, player);
-		ctx.aim.request(this.headingYaw, this.headingPitch);
+		compactPath(player);
+		syncProgress(player);
 
-		boolean drives = move.type() == MoveType.WALK || move.type() == MoveType.MINE
-				|| move.type() == MoveType.ASCEND || move.type() == MoveType.DESCEND;
-		boolean forward = false;
-		boolean left = false;
-		boolean right = false;
-		boolean jump = false;
-		boolean sprint = false;
-		boolean driving = false;
-		if (drives) {
-			float yawError = LookMath.delta(player.getYRot(), this.headingYaw);
-			double absError = Math.abs(yawError);
-			if (absError <= FORWARD_ERROR) {
-				forward = true;
-			} else if (absError <= STRAFE_FORWARD_ERROR) {
-				forward = true;
-				if (yawError > 0) {
-					right = true;
-				} else {
-					left = true;
-				}
-			} else if (absError <= STRAFE_ERROR) {
-				if (yawError > 0) {
-					right = true;
-				} else {
-					left = true;
+		double px = player.getX();
+		double py = player.getY();
+		double pz = player.getZ();
+		double vx = player.getDeltaMovement().x;
+		double vz = player.getDeltaMovement().z;
+		// Lookahead and jump timing work in blocks per tick.
+		double speed = Math.hypot(vx, vz);
+		// Gait and gaze thresholds use blocks per second, like HumanTiming draws.
+		double speedPerSecond = speed * 20.0;
+
+		// Target point on the smoothed curve.
+		double lookahead = clamp(LOOKAHEAD_BASE + LOOKAHEAD_SPEED * speed, LOOKAHEAD_MIN, LOOKAHEAD_MAX);
+		double targetX;
+		double targetZ;
+		if (move.type() == MoveType.ASCEND || move.type() == MoveType.DESCEND) {
+			// Steps and drops are entered through the destination cell centre.
+			// A long lookahead point rounds the corner before the transition
+			// and can pull the player into the side wall or off the wrong edge.
+			targetX = move.toX() + 0.5;
+			targetZ = move.toZ() + 0.5;
+		} else if (!this.spline.isEmpty() && this.spline.length() - this.progress >= 0.2) {
+			double viewS = Math.min(this.spline.length(), this.progress + lookahead);
+			double[] point = visibleLookahead(player, px, pz, viewS);
+			if (point != null) {
+				targetX = point[0];
+				targetZ = point[2];
+			} else if (move.fromY() == move.toY()) {
+				targetX = move.toX() + 0.5;
+				targetZ = move.toZ() + 0.5;
+			} else {
+				double[] near = this.spline.at(Math.min(this.spline.length(), this.progress + 0.4));
+				targetX = near[0];
+				targetZ = near[2];
+			}
+		} else {
+			targetX = move.toX() + 0.5;
+			targetZ = move.toZ() + 0.5;
+		}
+		double dx = targetX - px;
+		double dz = targetZ - pz;
+		float desiredYaw = Math.hypot(dx, dz) > 0.05
+				? LookMath.yaw(dx, 0.0, dz)
+				: (this.hasAim ? this.lastYaw : player.getYRot());
+
+		// Pitch from a long slope lookahead, committed with the heading.
+		double slope = this.spline.isEmpty() ? 0.0 : this.spline.slopeAhead(this.progress, PITCH_LOOKAHEAD);
+		double rawPitch = clamp(BASE_PITCH - slope * 0.85, MIN_PITCH, MAX_PITCH);
+
+		// Blend toward the interaction target during late approach.
+		double focusBlend = 0.0;
+		double focusPitch = rawPitch;
+		if (this.focusPoint != null) {
+			double fx = this.focusPoint[0] - px;
+			double fy = this.focusPoint[1] - player.getEyeY();
+			double fz = this.focusPoint[2] - pz;
+			double flat = Math.hypot(fx, fz);
+			if (flat < 3.2) {
+				double t = clamp((3.2 - flat) / 1.5, 0.0, 1.0);
+				focusBlend = t * t * (3.0 - 2.0 * t);
+				float fyaw = LookMath.yaw(fx, fy, fz);
+				desiredYaw = (float) (desiredYaw + LookMath.delta(desiredYaw, fyaw) * focusBlend);
+				focusPitch = clamp(LookMath.pitch(fx, fy, fz), -80.0, 80.0);
+				rawPitch = rawPitch + (focusPitch - rawPitch) * focusBlend;
+			}
+		}
+		double remainingLength = this.spline.isEmpty() ? 0.0 : this.spline.length() - this.progress;
+		boolean complexAhead = false;
+		int scanEnd = Math.min(this.path.size(), this.index + 5);
+		for (int i = this.index; i < scanEnd; i++) {
+			PathMove aheadMove = this.path.get(i);
+			if (aheadMove.type() != MoveType.WALK || aheadMove.needsBreaks()) {
+				complexAhead = true;
+				break;
+			}
+		}
+		double turnSoon = this.spline.isEmpty() ? 0.0 : this.spline.turnAhead(this.progress, 7.0);
+
+		// A person does not track a path with a continuous servo: they hold a
+		// heading while the hand rests, then make one smooth mouse correction.
+		// Steering and pitch targets are committed in sampled bursts and stay
+		// exactly constant in between (continuously only for interaction focus).
+		float yawError = LookMath.delta(player.getYRot(), desiredYaw);
+		double absError = Math.abs(yawError);
+		boolean retargetNow = player.onGround() && player.horizontalCollision && absError > 8.0;
+		this.pilotHeading(desiredYaw, rawPitch, focusBlend > 0.05, turnSoon, retargetNow, ctx);
+		float steerTarget = (float) this.steerYaw;
+
+		// An active glance is allowed to finish: its own offset can exceed the
+		// normal steering error bound, so the threshold opens while glancing.
+		double glanceErrorLimit = this.gaze.glancing() ? 32.0 : 20.0;
+		boolean allowGlance = focusBlend < 0.05 && !complexAhead && turnSoon < 22.0
+				&& absError < glanceErrorLimit && speedPerSecond > 2.2 && remainingLength > 6.0
+				&& this.recoveryTicks == 0;
+		double[] gazeOut = this.gaze.apply(steerTarget, this.steerPitch, allowGlance, false,
+				speedPerSecond, ctx.timing);
+		this.lastYaw = (float) gazeOut[0];
+		this.lastPitch = (float) gazeOut[1];
+		this.hasAim = true;
+		ctx.aim.request(this.lastYaw, this.lastPitch);
+
+		boolean forward = absError <= FORWARD_ERROR;
+
+		// Strafe trims residual error through sharper bends, with hysteresis.
+		if (this.strafeDir == 0) {
+			if (absError >= STRAFE_ENGAGE && absError <= STRAFE_MAX) {
+				this.strafeDir = yawError > 0 ? 1 : -1;
+			}
+		} else if (absError <= STRAFE_RELEASE) {
+			this.strafeDir = 0;
+		} else if ((this.strafeDir > 0 && yawError < -STRAFE_ENGAGE)
+				|| (this.strafeDir < 0 && yawError > STRAFE_ENGAGE)) {
+			this.strafeDir = -this.strafeDir;
+		}
+		boolean left = forward && this.strafeDir < 0;
+		boolean right = forward && this.strafeDir > 0;
+
+		// Occasional one-tick forward relaxation on long quiet straights.
+		if (this.relaxTicks > 0) {
+			this.relaxTicks--;
+			forward = false;
+		} else {
+			this.relaxTimer--;
+			if (this.relaxTimer <= 0) {
+				this.relaxTimer = ctx.timing.walkRelaxIntervalTicks();
+				if (forward && player.onGround() && absError < 8.0 && remainingLength > 7.0
+						&& !complexAhead && turnSoon < 10.0 && this.recoveryTicks == 0) {
+					this.relaxTicks = 1;
+					forward = false;
 				}
 			}
-			driving = forward || left || right;
-			boolean wet = inWater(player);
-			if (swimming(player)) {
+		}
+
+		boolean wet = inWater(player);
+		boolean jump = false;
+		if (swimming(player)) {
+			jump = true;
+		} else if (move.type() == MoveType.ASCEND) {
+			if (wet) {
+				jump = true;
+			} else if (player.onGround()) {
+				if (this.jumpMoveIndex != this.index) {
+					this.jumpMoveIndex = this.index;
+					this.jumpTriggerOffset = ctx.timing.range(-0.12, 0.14);
+				}
+				double tx = move.toX() + 0.5 - px;
+				double tz = move.toZ() + 0.5 - pz;
+				double horizontal = Math.hypot(tx, tz);
+				double inv = horizontal > 1.0e-6 ? 1.0 / horizontal : 0.0;
+				double towardSpeed = (vx * tx + vz * tz) * inv;
+				double trigger = 0.80 + 0.14 * speed + this.jumpTriggerOffset;
+				// Launch only when lined up with the destination cell's centre
+				// corridor; otherwise slide along the step face first so a
+				// taller neighbouring wall cannot catch the jump mid-air.
+				boolean linedUp = lateralToStep(px, pz, move) <= STEP_ALIGN_LATERAL;
+				if (linedUp) {
+					jump = horizontal <= trigger
+							&& (towardSpeed > 0.03 || player.horizontalCollision || horizontal <= trigger - 0.35);
+					// A diagonal step is approached at its shared corner: the
+					// player is already touching both faces while still about
+					// 1.13 blocks from the destination centre, so a collision
+					// hop has to cover that diagonal gap (a cardinal step is
+					// pinned about 0.8 blocks out).
+					double pinnedReach = move.isDiagonal() ? 1.17 : 0.86;
+					if (player.horizontalCollision && horizontal <= pinnedReach) {
+						jump = true;
+					}
+				} else {
+					jump = horizontal <= trigger - 0.35 && towardSpeed > 0.03;
+				}
+			}
+		} else if (player.onGround() && player.horizontalCollision && forward) {
+			// Recover from clipping a rounded corner: hop if the route ahead is higher.
+			double aheadY = this.spline.isEmpty() ? py : this.spline.at(Math.min(this.spline.length(), this.progress + 1.2))[1];
+			// A same-level walk onto a raised ground-cover cell (for example a
+			// dirt path on top of a full block) is ~0.94 high: too tall for the
+			// 0.6 auto-step, but well within jump height.
+			boolean raisedCover = move.type() == MoveType.WALK && !move.needsBreaks()
+					&& this.world.floorOffset(move.toX(), move.toY(), move.toZ()) > 0.3;
+			if (aheadY > py + 0.45 || raisedCover) {
 				jump = true;
 			}
-			if (move.type() == MoveType.ASCEND) {
-				if (wet) {
-					// Swimming out onto a bank: keep jump held while steering
-					// toward the ledge so the player climbs out at the edge.
-					jump = true;
-				} else if (player.onGround()) {
-					double tx = move.toX() + 0.5 - player.getX();
-					double tz = move.toZ() + 0.5 - player.getZ();
-					double horizontal = Math.hypot(tx, tz);
-					double inv = horizontal > 1.0e-6 ? 1.0 / horizontal : 0.0;
-					double vx = player.getDeltaMovement().x;
-					double vz = player.getDeltaMovement().z;
-					double towardSpeed = (vx * tx + vz * tz) * inv;
-					double inputToward = 0.0;
-					if (driving) {
-						double[] input = inputDirection(player.getYRot(), forward, left, right);
-						inputToward = (input[0] * tx + input[1] * tz) * inv;
-					}
-					jump = horizontal <= JUMP_DISTANCE
-							&& (towardSpeed > 0.08 || player.horizontalCollision
-									|| (horizontal <= JUMP_RECOVER_DISTANCE && inputToward > 0.5));
-				}
-			}
-			sprint = forward && !wet && absError <= SPRINT_ERROR && hasRunway();
 		}
+
+		// Sprint latches per straight, clear stretch instead of toggling per tick.
+		// A long sprint is occasionally eased back to a walk for a short rest,
+		// so speed is not one constant .28 for the whole trip.
+		if (this.sprintRestTicks > 0) {
+			this.sprintRestTicks--;
+		}
+		boolean eligible = isSprintEligible(player, remainingLength) && this.sprintRestTicks == 0;
+		if (this.sprintLatched) {
+			this.sprintRunTicks--;
+			if (!eligible || !forward || absError > 65.0) {
+				this.sprintLatched = false;
+			} else if (this.sprintRunTicks <= 0) {
+				this.sprintLatched = false;
+				this.sprintRestTicks = ctx.timing.range(18, 55);
+			}
+		} else if (eligible && !this.sprintEligibleBefore) {
+			this.sprintLatched = ctx.timing.random().nextDouble() < this.sprintPreference;
+			if (this.sprintLatched) {
+				this.sprintRunTicks = ctx.timing.range(70, 220);
+				this.flatJumpTimer = ctx.timing.range(6, 18);
+			}
+		}
+		this.sprintEligibleBefore = eligible && this.sprintRestTicks == 0;
+		boolean sprint = this.sprintLatched && forward && !wet;
+
+		// Occasional flat-ground hop on a clear straight: players commonly
+		// bounce along while sprinting in the open, which shows up as brief
+		// airborne stretches and small speed spikes.
+		if (this.flatJumpTimer > 0) {
+			this.flatJumpTimer--;
+		}
+		if (!jump && sprint && forward && player.onGround() && !player.horizontalCollision
+				&& this.recoveryTicks == 0 && this.relaxTicks == 0 && absError < 15.0
+				&& remainingLength > 4.5 && turnSoon < 14.0 && move.type() == MoveType.WALK
+				&& !move.needsBreaks() && this.flatJumpTimer <= 0 && flatJumpClear(player, move)) {
+			jump = true;
+			this.flatJumpTimer = ctx.timing.flatJumpIntervalTicks();
+		}
+
+		// Backing away from the block gives the camera a clean line to the
+		// visible route; if that still does not free the player, replan from
+		// the new cell instead of looping through the same wall pin.
+		boolean backpedal = false;
+		if (this.recoveryTicks > 0) {
+			this.recoveryTicks--;
+			forward = false;
+			left = false;
+			right = false;
+			jump = false;
+			sprint = false;
+			backpedal = true;
+		} else if (updateStuck(player, forward || left || right, settled(player))) {
+			// A step-up that cannot rise is a route problem, not a steering
+			// wobble: replan from here right away instead of hopping against
+			// the ceiling.
+			if (move.type() == MoveType.ASCEND && player.onGround() && player.horizontalCollision) {
+				return requestReplan(ctx, "step up blocked at " + format(player.blockPosition()));
+			}
+			this.recoveryAttempts++;
+			if (this.recoveryAttempts >= 2) {
+				this.recoveryAttempts = 0;
+				return requestReplan(ctx, "stuck at " + format(player.blockPosition()));
+			}
+			this.recoveryTicks = ctx.timing.range(5, 8);
+			this.strafeDir = 0;
+			this.stuckTicks = 0;
+			this.stuckProgressAnchor = this.progress;
+		}
+
+		// A jump-up that still collides with the step while it cannot gain
+		// height (on the ground, at the apex or falling) is pinned against it:
+		// a two-block wall, a corner of a taller neighbour, or a low ceiling.
+		// Rising ticks are expected to graze the face on a normal step-up, so
+		// they do not count; colliding all the way through the jump does.
+		if (move.type() == MoveType.ASCEND) {
+			boolean pinned = forward && player.horizontalCollision
+					&& (player.onGround() || player.getDeltaMovement().y <= 0.0);
+			if (pinned) {
+				if (++this.ascendBlockedTicks > ASCEND_BLOCKED_LIMIT) {
+					return requestReplan(ctx, "step up blocked at " + format(player.blockPosition()));
+				}
+			} else if (!player.horizontalCollision) {
+				this.ascendBlockedTicks = 0;
+			}
+		} else {
+			this.ascendBlockedTicks = 0;
+		}
+
+		this.lastForwardHeld = forward;
 		ctx.keys.forward(forward);
-		ctx.keys.backward(false);
+		ctx.keys.backward(backpedal);
 		ctx.keys.left(left);
 		ctx.keys.right(right);
 		ctx.keys.jump(jump);
 		ctx.keys.sprint(sprint);
-
-		if (stuck(player, driving)) {
-			return requestReplan(ctx, "stuck at " + format(player.blockPosition()));
-		}
 		return Result.RUNNING;
 	}
 
-	/**
-	 * Refreshes the held camera target. Small drift waits for the hold timer so
-	 * corrections stay sparse; real turns and slope changes update right away.
-	 */
-	private void updateHeading(TaskContext ctx, LocalPlayer player) {
-		double[] ahead = lookAhead(player, HEADING_LOOKAHEAD);
-		double dx = ahead[0] - player.getX();
-		double dz = ahead[2] - player.getZ();
-		float desiredYaw = Math.hypot(dx, dz) > 0.05
-				? LookMath.yaw(dx, 0.0, dz)
-				: this.headingYaw;
-		double slope = elevationSlope();
-		float desiredPitch = (float) clamp(BASE_PITCH - slope, MIN_PITCH, MAX_PITCH);
-		if (!this.headingReady) {
-			this.headingReady = true;
-			this.headingYaw = desiredYaw;
-			this.headingPitch = desiredPitch;
-			this.headingHold = ctx.timing.range(3, 7);
+	/** Drops consumed moves so spline rebuilds for appended legs stay cheap. */
+	private void compactPath(LocalPlayer player) {
+		if (this.index < PATH_COMPACT_THRESHOLD || this.mining != null || this.pillar != null
+				|| !this.pendingBreaks.isEmpty()) {
 			return;
 		}
-		if (this.headingHold > 0) {
-			this.headingHold--;
+		int drop = this.index;
+		this.path.subList(0, drop).clear();
+		this.index -= drop;
+		this.breakMoveIndex = -1;
+		this.jumpMoveIndex = -1;
+		this.pendingBreaks.clear();
+		rebuildSpline();
+		if (this.spline.isEmpty()) {
+			this.progress = 0.0;
+		} else {
+			this.progress = this.spline.project(player.getX(), player.getZ(),
+					0.0, Math.min(this.spline.length(), 3.0));
 		}
-		float yawError = Math.abs(LookMath.delta(this.headingYaw, desiredYaw));
-		float pitchError = Math.abs(desiredPitch - this.headingPitch);
-		boolean bigTurn = yawError >= HEADING_TURN || pitchError >= PITCH_TURN;
-		boolean smallTurn = this.headingHold <= 0
-				&& (yawError >= HEADING_DEADBAND || pitchError >= PITCH_DEADBAND);
-		if (bigTurn || smallTurn) {
-			this.headingYaw = desiredYaw;
-			this.headingPitch = desiredPitch;
-			this.headingHold = bigTurn ? ctx.timing.range(2, 5) : ctx.timing.range(4, 9);
-		}
+		this.stuckProgressAnchor = this.progress;
+		this.stuckTicks = 0;
 	}
 
-	/** Point on the remaining path at the given horizontal distance from the player. */
-	private double[] lookAhead(LocalPlayer player, double distance) {
-		double rx = player.getX();
-		double ry = player.getY();
-		double rz = player.getZ();
-		double dirX = 0.0;
-		double dirZ = 0.0;
-		double remain = distance;
-		int end = Math.min(this.path.size(), this.index + 10);
-		for (int i = this.index; i < end; i++) {
-			PathMove move = this.path.get(i);
-			if (move.toX() == move.fromX() && move.toZ() == move.fromZ()) {
-				ry = move.toY();
-				continue;
-			}
-			double nx = move.toX() + 0.5;
-			double ny = move.toY();
-			double nz = move.toZ() + 0.5;
-			double dx = nx - rx;
-			double dz = nz - rz;
-			double length = Math.hypot(dx, dz);
-			if (length < 1.0e-6) {
-				ry = ny;
-				continue;
-			}
-			dirX = dx / length;
-			dirZ = dz / length;
-			if (remain <= length) {
-				double t = remain / length;
-				return new double[] {rx + dx * t, ry + (ny - ry) * t, rz + dz * t, remain};
-			}
-			remain -= length;
-			rx = nx;
-			ry = ny;
-			rz = nz;
-		}
-		if (dirX == 0.0 && dirZ == 0.0) {
-			PathMove move = this.path.get(this.index);
-			return new double[] {move.toX() + 0.5, move.toY(), move.toZ() + 0.5, 0.0};
-		}
-		return new double[] {rx + dirX * remain, ry, rz + dirZ * remain, remain};
+	private boolean settled(LocalPlayer player) {
+		return player.onGround() || inWater(player);
 	}
 
-	/** Upcoming slope in degrees, positive when the route climbs ahead. */
-	private double elevationSlope() {
-		if (this.index >= this.path.size()) {
-			return 0.0;
-		}
-		PathMove first = this.path.get(this.index);
-		double startY = first.fromY();
-		double rx = first.fromX() + 0.5;
-		double ry = startY;
-		double rz = first.fromZ() + 0.5;
-		double remain = PITCH_LOOKAHEAD;
-		double travelled = 0.0;
-		int end = Math.min(this.path.size(), this.index + 10);
-		for (int i = this.index; i < end; i++) {
-			PathMove move = this.path.get(i);
-			if (move.toX() == move.fromX() && move.toZ() == move.fromZ()) {
-				ry = move.toY();
-				continue;
+	/** True when a standing hop clears the head and the route stays level just ahead. */
+	private boolean flatJumpClear(LocalPlayer player, PathMove move) {
+		BlockPos feet = player.blockPosition();
+		int x = feet.getX();
+		int y = feet.getY();
+		int z = feet.getZ();
+		for (int dy = 1; dy <= 3; dy++) {
+			if (!this.world.isPassable(x, y + dy, z)
+					|| !this.world.isPassable(move.toX(), move.toY() + dy, move.toZ())) {
+				return false;
 			}
-			double nx = move.toX() + 0.5;
-			double ny = move.toY();
-			double nz = move.toZ() + 0.5;
-			double dx = nx - rx;
-			double dz = nz - rz;
-			double length = Math.hypot(dx, dz);
-			if (length < 1.0e-6) {
-				ry = ny;
-				continue;
-			}
-			if (remain <= length) {
-				double t = remain / length;
-				double endY = ry + (ny - ry) * t;
-				double total = travelled + remain;
-				return total < 0.5 ? 0.0 : Math.toDegrees(Math.atan2(endY - startY, total));
-			}
-			remain -= length;
-			travelled += length;
-			rx = nx;
-			ry = ny;
-			rz = nz;
 		}
-		if (travelled < 0.5) {
-			return 0.0;
-		}
-		return Math.toDegrees(Math.atan2(ry - startY, travelled));
+		double aheadY = this.spline.isEmpty()
+				? y
+				: this.spline.at(Math.min(this.spline.length(), this.progress + 1.1))[1];
+		return Math.abs(aheadY - y) < 0.05;
 	}
 
-	/** World-space unit direction of the currently pressed movement keys. */
-	private static double[] inputDirection(float yaw, boolean forward, boolean left, boolean right) {
-		double f = forward ? 1.0 : 0.0;
-		double s = (left ? 1.0 : 0.0) - (right ? 1.0 : 0.0);
-		double radians = Math.toRadians(yaw);
-		double ux = -Math.sin(radians) * f + Math.cos(radians) * s;
-		double uz = Math.cos(radians) * f + Math.sin(radians) * s;
-		double length = Math.hypot(ux, uz);
-		return length > 1.0e-6 ? new double[] {ux / length, uz / length} : new double[] {0.0, 0.0};
+	private boolean isSprintEligible(LocalPlayer player, double remainingLength) {
+		if (remainingLength < 8.0) {
+			return false;
+		}
+		if (this.spline.isEmpty() || this.spline.turnAhead(this.progress, SPRINT_LOOKAHEAD) > 30.0) {
+			return false;
+		}
+		int scanEnd = Math.min(this.path.size(), this.index + 3);
+		for (int i = this.index; i < scanEnd; i++) {
+			PathMove aheadMove = this.path.get(i);
+			if (aheadMove.type() != MoveType.WALK || aheadMove.needsBreaks()) {
+				return false;
+			}
+		}
+		return !inWater(player);
 	}
 
 	/**
-	 * Block cell used to compare the player against path moves. In a water
-	 * column this is the top water cell, so a swimmer whose feet sit a little
-	 * below the surface still lines up with the planned surface node.
+	 * Tracks progress along the curve. Returns true when the player has made
+	 * no measurable progress for a while despite holding movement input.
 	 */
+	private boolean updateStuck(LocalPlayer player, boolean driving, boolean groundedOrSwimming) {
+		if (!driving || !groundedOrSwimming) {
+			return false;
+		}
+		double delta = this.progress - this.stuckProgressAnchor;
+		if (delta > 0.12) {
+			this.stuckProgressAnchor = this.progress;
+			this.stuckTicks = 0;
+			this.recoveryAttempts = 0;
+			return false;
+		}
+		this.stuckTicks++;
+		return this.stuckTicks > STUCK_TRIGGER_TICKS;
+	}
+
+	/**
+	 * A small knock or slide off the line is fine: pure pursuit steers back.
+	 * Only a large lateral displacement, or a fall to a different level while
+	 * grounded, justifies a fresh search.
+	 */
+	private boolean corridorOk(LocalPlayer player, BlockPos feet) {
+		if (this.spline.isEmpty()) {
+			return true;
+		}
+		double[] p = this.spline.at(this.progress);
+		double lateral = Math.hypot(player.getX() - p[0], player.getZ() - p[2]);
+		if (lateral > 2.6) {
+			return false;
+		}
+		if (player.onGround() || inWater(player)) {
+			if (Math.abs(feet.getY() - p[1]) > 2.2) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/** Block cell used to compare the player against path moves. */
 	private BlockPos navCell(LocalPlayer player) {
 		BlockPos feet = player.blockPosition();
 		int x = feet.getX();
@@ -546,44 +1110,6 @@ public final class PathFollower {
 				|| (this.world.isWater(x, y, z) && this.world.isWater(x, y - 1, z));
 	}
 
-	private boolean stuck(LocalPlayer player, boolean driving) {
-		if (!driving || !onFooting(player)) {
-			this.anchorX = Double.NaN;
-			this.stuckTicks = 0;
-			return false;
-		}
-		if (Double.isNaN(this.anchorX)) {
-			this.anchorX = player.getX();
-			this.anchorZ = player.getZ();
-			this.stuckTicks = 0;
-			return false;
-		}
-		double dx = player.getX() - this.anchorX;
-		double dz = player.getZ() - this.anchorZ;
-		if (dx * dx + dz * dz > 0.08 * 0.08) {
-			this.anchorX = player.getX();
-			this.anchorZ = player.getZ();
-			this.stuckTicks = 0;
-			return false;
-		}
-		this.stuckTicks++;
-		return this.stuckTicks > MAX_STUCK_TICKS;
-	}
-
-	/** Sprint on stretches with a few clear moves ahead; walk into tight spots. */
-	private boolean hasRunway() {
-		int horizontal = 0;
-		int end = Math.min(this.path.size(), this.index + 5);
-		for (int i = this.index; i < end; i++) {
-			PathMove move = this.path.get(i);
-			if (move.type() == MoveType.PILLAR_UP || move.type() == MoveType.MINE_DOWN || move.needsBreaks()) {
-				break;
-			}
-			horizontal++;
-		}
-		return horizontal >= 3;
-	}
-
 	private static boolean atDestination(BlockPos feet, PathMove move) {
 		return feet.getX() == move.toX() && feet.getY() == move.toY() && feet.getZ() == move.toZ();
 	}
@@ -599,8 +1125,7 @@ public final class PathFollower {
 			boolean skippable = true;
 			for (int k = this.index; k < ahead; k++) {
 				PathMove skipped = this.path.get(k);
-				if (skipped.needsBreaks() || skipped.type() == MoveType.PILLAR_UP
-						|| skipped.type() == MoveType.MINE_DOWN) {
+				if (!canAutoAdvance(skipped)) {
 					skippable = false;
 					break;
 				}
@@ -612,39 +1137,6 @@ public final class PathFollower {
 		return this.index;
 	}
 
-	/**
-	 * True while the player's current cell is still a reasonable place to
-	 * steer from for this move: mid-jump over a step, mid-fall down a drop,
-	 * pillaring, or a same-level slide onto a standable neighbor beside the
-	 * planned line.
-	 */
-	private boolean offPathAllowed(LocalPlayer player, PathMove move, BlockPos feet) {
-		if (!player.onGround() && !inWater(player)) {
-			return switch (move.type()) {
-				case ASCEND, DESCEND, MINE_DOWN -> true;
-				case PILLAR_UP -> this.pillar != null
-						|| (feet.getX() == move.fromX() && feet.getZ() == move.fromZ());
-				default -> false;
-			};
-		}
-		if (move.type() == MoveType.PILLAR_UP && this.pillar != null) {
-			return true;
-		}
-		if (feet.getY() != move.fromY()) {
-			return false;
-		}
-		if (!this.world.isStandingSpot(feet.getX(), feet.getY(), feet.getZ())) {
-			return false;
-		}
-		double dx = move.toX() - move.fromX();
-		double dz = move.toZ() - move.fromZ();
-		double px = player.getX() - (move.fromX() + 0.5);
-		double pz = player.getZ() - (move.fromZ() + 0.5);
-		double lengthSq = dx * dx + dz * dz;
-		double t = lengthSq < 1.0e-9 ? 0.0 : Math.max(0.0, Math.min(1.0, (px * dx + pz * dz) / lengthSq));
-		return Math.hypot(px - dx * t, pz - dz * t) <= 1.2;
-	}
-
 	private Result advance(TaskContext ctx) {
 		if (this.mining != null) {
 			this.mining.cancel(ctx);
@@ -652,6 +1144,7 @@ public final class PathFollower {
 		}
 		this.pillar = null;
 		this.index++;
+		this.lastForwardHeld = false;
 		resetMoveTracking();
 		return this.index >= this.path.size() ? Result.ARRIVED : Result.RUNNING;
 	}
@@ -663,8 +1156,11 @@ public final class PathFollower {
 		}
 		this.pillar = null;
 		this.pendingBreaks.clear();
-		this.path = List.of();
+		this.path.clear();
 		this.index = 0;
+		this.spline = PathSpline.EMPTY;
+		this.progress = 0.0;
+		this.moveS = new double[0];
 		resetMoveTracking();
 		this.replanReason = why;
 		this.replans++;
@@ -672,13 +1168,55 @@ public final class PathFollower {
 			this.failure = why + " (after " + this.replans + " replans)";
 			return Result.FAILED;
 		}
-		if (onFooting(ctx.player())) {
-			beginSearch(navCell(ctx.player()));
+		LocalPlayer player = ctx.player();
+		if (onFooting(player)) {
+			boolean near = this.hasReplanSpot && this.replanWindow > 0
+					&& Math.abs(player.getX() - this.replanSpotX) < 3.5
+					&& Math.abs(player.getZ() - this.replanSpotZ) < 3.5
+					&& Math.abs(player.getY() - this.replanSpotY) < 1.6;
+			this.replanStreak = near ? this.replanStreak + 1 : 0;
+			this.replanSpotX = player.getX();
+			this.replanSpotY = player.getY();
+			this.replanSpotZ = player.getZ();
+			this.hasReplanSpot = true;
+			this.replanWindow = 100;
+			if (this.replanStreak >= 1) {
+				// Searching again from the same spot tends to return the same
+				// route into the same wall. Back away first so the next search
+				// starts from a fresh cell, alternating the lateral component.
+				this.escapeSide = (this.replanStreak & 1) == 0 ? 1 : -1;
+				this.escapeTicks = ctx.timing.range(6, 10);
+				this.recoveryTicks = 0;
+				this.recoveryAttempts = 0;
+				this.strafeDir = 0;
+				this.lastForwardHeld = false;
+				this.needReplan = true;
+				return Result.RUNNING;
+			}
+			beginSearch(navCell(player));
 			this.needReplan = false;
 		} else {
 			this.needReplan = true;
 		}
 		return Result.RUNNING;
+	}
+
+	private boolean clearCol(int x, int y, int z) {
+		return this.world.isPassable(x, y, z) && this.world.isPassable(x, y + 1, z);
+	}
+
+	private boolean stepUpCornerOpen(int cx, int cz, int y) {
+		if (!clearCol(cx, y + 1, cz)) {
+			return false;
+		}
+		if (this.world.isDangerous(cx, y + 1, cz) || this.world.isDangerous(cx, y + 2, cz)) {
+			return false;
+		}
+		if (this.world.isSupport(cx, y, cz)) {
+			return true;
+		}
+		return clearCol(cx, y, cz) && this.world.isSupport(cx, y - 1, cz)
+				&& !this.world.isDangerous(cx, y - 1, cz);
 	}
 
 	private String validate(TaskContext ctx, PathMove move) {
@@ -703,7 +1241,7 @@ public final class PathFollower {
 					return "floor under " + format(move.toX(), move.toY(), move.toZ()) + " is gone";
 				}
 				if (move.isDiagonal()) {
-					int cx = move.fromX() + (move.toX() - move.fromX());
+					int cx = move.toX();
 					int cz = move.fromZ();
 					if (!cornerOpen(move, cx, move.fromY(), cz) || !cornerOpen(move, move.fromX(), move.fromY(), move.toZ())) {
 						return "diagonal corner is blocked";
@@ -711,15 +1249,25 @@ public final class PathFollower {
 				}
 			}
 			case ASCEND -> {
-				if (!open(move, move.fromX(), move.fromY() + 1, move.fromZ())) {
+				if (!open(move, move.fromX(), move.fromY() + 1, move.fromZ())
+						|| !open(move, move.fromX(), move.fromY() + 2, move.fromZ())) {
 					return "no room to jump at " + format(move.fromX(), move.fromY(), move.fromZ());
 				}
 				if (!this.world.isSupport(move.toX(), move.toY() - 1, move.toZ())
 						|| this.world.isDangerous(move.toX(), move.toY() - 1, move.toZ())) {
 					return "step at " + format(move.toX(), move.toY(), move.toZ()) + " is gone";
 				}
+				if (this.world.floorOffset(move.toX(), move.toY(), move.toZ()) > PathSearch.JUMPABLE_STEP_OFFSET) {
+					return "step at " + format(move.toX(), move.toY(), move.toZ()) + " is too tall";
+				}
 				if (!open(move, move.toX(), move.toY(), move.toZ()) || !open(move, move.toX(), move.toY() + 1, move.toZ())) {
 					return "step destination is blocked";
+				}
+				if (move.isDiagonal()) {
+					if (!stepUpCornerOpen(move.toX(), move.fromZ(), move.fromY())
+							|| !stepUpCornerOpen(move.fromX(), move.toZ(), move.fromY())) {
+						return "diagonal step corner is blocked";
+					}
 				}
 			}
 			case DESCEND -> {
@@ -730,6 +1278,12 @@ public final class PathFollower {
 					if (!this.world.isPassable(move.toX(), y, move.toZ())
 							|| !this.world.isPassable(move.toX(), y + 1, move.toZ())) {
 						return "drop path is blocked";
+					}
+				}
+				if (move.isDiagonal()) {
+					if (!clearCol(move.toX(), move.fromY(), move.fromZ())
+							|| !clearCol(move.fromX(), move.fromY(), move.toZ())) {
+						return "diagonal drop corner is blocked";
 					}
 				}
 			}
@@ -805,15 +1359,11 @@ public final class PathFollower {
 		}
 		this.pillar = null;
 		this.pendingBreaks.clear();
+		this.lastForwardHeld = false;
 	}
 
 	public String failure() {
 		return this.failure;
-	}
-
-	/** Node expansions of the most recently completed search. */
-	public int lastExpanded() {
-		return this.lastExpanded;
 	}
 
 	public String detail() {
