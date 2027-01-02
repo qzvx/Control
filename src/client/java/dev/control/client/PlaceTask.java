@@ -2,6 +2,7 @@ package dev.control.client;
 
 import dev.control.core.path.Goal;
 import dev.control.core.path.PathSearch;
+import dev.control.core.path.PathWorld;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.phys.Vec3;
 
@@ -52,6 +53,11 @@ public final class PlaceTask implements BotTask {
 			if (status == PlacementAction.Status.FAILED) {
 				String why = this.placement.failure();
 				this.placement = null;
+				if (why != null && why.contains("overlaps the player")) {
+					// The player drifted into the cell while the action was
+					// starting: walk back out and approach again.
+					return TaskStatus.RUNNING;
+				}
 				if (this.stage == 0 && why != null && why.startsWith("no usable support face")) {
 					this.stage = 1;
 					return TaskStatus.RUNNING;
@@ -64,7 +70,7 @@ public final class PlaceTask implements BotTask {
 
 		if (this.follower != null) {
 			this.equipDuringApproach(ctx);
-			if (this.stage == 0 && closeEnough(ctx)) {
+			if (this.stage == 0 && closeEnough(ctx) && !PlacementAction.overlapsPlayer(ctx.player(), this.target)) {
 				this.follower.cancel(ctx);
 				this.follower = null;
 				this.placement = new PlacementAction(this.target);
@@ -85,16 +91,19 @@ public final class PlaceTask implements BotTask {
 				return TaskStatus.RUNNING;
 			}
 			this.follower = null;
+			if (PlacementAction.overlapsPlayer(ctx.player(), this.target)) {
+				return TaskStatus.RUNNING;
+			}
 			this.placement = new PlacementAction(this.target);
 			return TaskStatus.RUNNING;
 		}
 
-		if (this.stage == 0 && closeEnough(ctx)) {
+		if (this.stage == 0 && closeEnough(ctx) && !PlacementAction.overlapsPlayer(ctx.player(), this.target)) {
 			this.placement = new PlacementAction(this.target);
 			return TaskStatus.RUNNING;
 		}
 
-		ClientPathWorld world = new ClientPathWorld(ctx.level(), ctx.player());
+		PathWorld world = new AvoidCellWorld(new ClientPathWorld(ctx.level(), ctx.player()), this.target);
 		Goal goal = this.stage == 0
 				? new TargetApproachGoal(ctx.level(), ctx.player(), this.target, true)
 				: Goal.within(this.target.getX(), this.target.getY(), this.target.getZ(), FALLBACK_APPROACH);

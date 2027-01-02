@@ -224,7 +224,7 @@ public final class PlacementAction {
 		return !INTERACTIVE.contains(block);
 	}
 
-	private static boolean overlapsPlayer(LocalPlayer player, BlockPos pos) {
+	static boolean overlapsPlayer(LocalPlayer player, BlockPos pos) {
 		AABB cell = new AABB(pos.getX(), pos.getY(), pos.getZ(), pos.getX() + 1.0, pos.getY() + 1.0, pos.getZ() + 1.0);
 		return player.getBoundingBox().intersects(cell);
 	}

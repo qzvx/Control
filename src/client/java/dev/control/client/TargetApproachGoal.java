@@ -8,9 +8,6 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.world.level.ClipContext;
-import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
 /**
@@ -54,14 +51,7 @@ public final class TargetApproachGoal implements Goal {
 	private boolean seesTarget(Vec3 eye) {
 		Vec3 center = Vec3.atCenterOf(this.target);
 		for (Direction face : orderedDirections(eye, center)) {
-			Vec3 point = AimPoints.faceCenter(this.target, face);
-			if (eye.distanceTo(point) > this.reach) {
-				continue;
-			}
-			Vec3 normal = new Vec3(face.getStepX(), face.getStepY(), face.getStepZ());
-			BlockHitResult hit = this.clip(eye, point.add(normal.scale(0.002)));
-			if (hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(this.target)
-					&& hit.getDirection() == face) {
+			if (AimPoints.faceVisible(this.level, this.player, eye, this.target, face, this.reach)) {
 				return true;
 			}
 		}
@@ -77,22 +67,11 @@ public final class TargetApproachGoal implements Goal {
 					|| !PlacementAction.isSafeSupport(this.level, supportPos)) {
 				continue;
 			}
-			Vec3 point = AimPoints.faceCenter(supportPos, face);
-			if (eye.distanceTo(point) > this.reach) {
-				continue;
-			}
-			Vec3 normal = new Vec3(face.getStepX(), face.getStepY(), face.getStepZ());
-			BlockHitResult hit = this.clip(eye, point.add(normal.scale(0.002)));
-			if (InteractionUtil.hitsFace(hit, supportPos, face)) {
+			if (AimPoints.faceVisible(this.level, this.player, eye, supportPos, face, this.reach)) {
 				return true;
 			}
 		}
 		return false;
-	}
-
-	private BlockHitResult clip(Vec3 from, Vec3 to) {
-		return this.level.clip(new ClipContext(from, to, ClipContext.Block.OUTLINE,
-				ClipContext.Fluid.NONE, this.player));
 	}
 
 	/** All six directions, ordered from most toward the eye to least. */

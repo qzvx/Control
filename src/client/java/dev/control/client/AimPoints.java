@@ -29,11 +29,25 @@ public final class AimPoints {
 	public record FaceAim(Vec3 point, float yaw, float pitch, Direction face, BlockHitResult hit) {
 	}
 
-	private static final int MAX_ATTEMPTS = 10;
+	private static final int RANDOM_ATTEMPTS = 8;
 	private static final double JITTER = 0.06;
 	private static final double MIN_UV = 0.16;
 	private static final double MAX_UV = 0.84;
 	private static final double SIGMA_UV = 0.17;
+	/** How far the verification ray continues past the clicked point into the block. */
+	private static final double RAY_INSET = 0.002;
+	/**
+	 * Interior face points tested by both the approach goal and the sampler.
+	 * Vanilla's block clip only visits cells the ray actually passes through,
+	 * so the ray has to end just inside the target block. Testing the same
+	 * points in the goal and the action keeps them from disagreeing about
+	 * whether a face is visible from a standing cell.
+	 */
+	private static final double[][] CANDIDATE_UV = {
+			{0.5, 0.5},
+			{0.32, 0.32}, {0.68, 0.32}, {0.32, 0.68}, {0.68, 0.68},
+			{0.5, 0.3}, {0.5, 0.7}, {0.3, 0.5}, {0.7, 0.5}
+	};
 
 	private AimPoints() {
 	}
@@ -101,22 +115,33 @@ public final class AimPoints {
 		}
 		Vec3 view = viewVector(yaw, pitch);
 		double[] cursorUv = viewOnFace(eye, view, pos, face);
-		for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-			double u;
-			double v;
-			if (attempt == 0 && cursorUv != null) {
-				u = clamp(cursorUv[0] + timing.gaussian() * JITTER, 0.2, 0.8);
-				v = clamp(cursorUv[1] + timing.gaussian() * JITTER, 0.2, 0.8);
-			} else if (attempt == 1 && cursorUv != null) {
-				// Second try: the plain projection with no jitter.
-				u = clamp(cursorUv[0], 0.22, 0.78);
-				v = clamp(cursorUv[1], 0.22, 0.78);
-			} else {
-				u = clamp(0.5 + timing.gaussian() * SIGMA_UV, MIN_UV, MAX_UV);
-				v = clamp(0.5 + timing.gaussian() * SIGMA_UV, MIN_UV, MAX_UV);
+		if (cursorUv != null) {
+			// Start near where the cursor already meets the face, first with a
+			// small hand jitter and then with the plain projection.
+			FaceAim near = sampleAt(level, entity, eye, pos, face, reach,
+					clamp(cursorUv[0] + timing.gaussian() * JITTER, 0.2, 0.8),
+					clamp(cursorUv[1] + timing.gaussian() * JITTER, 0.2, 0.8));
+			if (near != null) {
+				return near;
 			}
-			Vec3 point = pointOnFace(pos, face, u, v);
-			FaceAim aim = verify(level, entity, eye, pos, face, point, reach);
+			FaceAim plain = sampleAt(level, entity, eye, pos, face, reach,
+					clamp(cursorUv[0], 0.22, 0.78), clamp(cursorUv[1], 0.22, 0.78));
+			if (plain != null) {
+				return plain;
+			}
+		}
+		// Deterministic interior points come before random draws so every
+		// point the approach goal accepts can also be sampled by the action.
+		for (double[] uv : CANDIDATE_UV) {
+			FaceAim aim = sampleAt(level, entity, eye, pos, face, reach, uv[0], uv[1]);
+			if (aim != null) {
+				return aim;
+			}
+		}
+		for (int attempt = 0; attempt < RANDOM_ATTEMPTS; attempt++) {
+			double u = clamp(0.5 + timing.gaussian() * SIGMA_UV, MIN_UV, MAX_UV);
+			double v = clamp(0.5 + timing.gaussian() * SIGMA_UV, MIN_UV, MAX_UV);
+			FaceAim aim = sampleAt(level, entity, eye, pos, face, reach, u, v);
 			if (aim != null) {
 				return aim;
 			}
@@ -124,15 +149,20 @@ public final class AimPoints {
 		return null;
 	}
 
+	private static FaceAim sampleAt(Level level, Entity entity, Vec3 eye, BlockPos pos, Direction face,
+			double reach, double u, double v) {
+		Vec3 point = pointOnFace(pos, face, u, v);
+		return verify(level, entity, eye, pos, face, point, reach);
+	}
+
 	private static FaceAim verify(Level level, Entity entity, Vec3 eye, BlockPos pos, Direction face,
 			Vec3 point, double reach) {
-		Vec3 normal = new Vec3(face.getStepX(), face.getStepY(), face.getStepZ());
 		if (eye.distanceTo(point) > reach) {
 			return null;
 		}
-		Vec3 outside = point.add(normal.scale(0.002));
-		BlockHitResult hit = level.clip(new ClipContext(eye, outside, ClipContext.Block.OUTLINE,
-				ClipContext.Fluid.NONE, entity));
+		// The clip has to end inside the block: with the endpoint outside, the
+		// ray never visits the cells of the block it is supposed to hit.
+		BlockHitResult hit = rayToFace(level, entity, eye, pos, face, point);
 		if (hit.getType() != HitResult.Type.BLOCK
 				|| !hit.getBlockPos().equals(pos)
 				|| hit.getDirection() != face) {
@@ -142,6 +172,40 @@ public final class AimPoints {
 		double dy = point.y - eye.y;
 		double dz = point.z - eye.z;
 		return new FaceAim(point, LookMath.yaw(dx, dy, dz), LookMath.pitch(dx, dy, dz), face, hit);
+	}
+
+	private static BlockHitResult rayToFace(Level level, Entity entity, Vec3 eye, BlockPos pos, Direction face,
+			Vec3 point) {
+		Vec3 normal = new Vec3(face.getStepX(), face.getStepY(), face.getStepZ());
+		Vec3 inside = point.subtract(normal.scale(RAY_INSET));
+		return level.clip(new ClipContext(eye, inside, ClipContext.Block.OUTLINE,
+				ClipContext.Fluid.NONE, entity));
+	}
+
+	/**
+	 * True when a standing eye position can actually see a usable interior
+	 * point on the face: within reach and unobstructed up to the face plane.
+	 * Uses the same candidate points and inset ray as the action sampler.
+	 */
+	public static boolean faceVisible(Level level, Entity entity, Vec3 eye, BlockPos pos, Direction face,
+			double reach) {
+		Vec3 normal = new Vec3(face.getStepX(), face.getStepY(), face.getStepZ());
+		if (eye.subtract(faceCenter(pos, face)).dot(normal) <= 0.01) {
+			return false;
+		}
+		for (double[] uv : CANDIDATE_UV) {
+			Vec3 point = pointOnFace(pos, face, uv[0], uv[1]);
+			if (eye.distanceTo(point) > reach) {
+				continue;
+			}
+			BlockHitResult hit = rayToFace(level, entity, eye, pos, face, point);
+			if (hit.getType() == HitResult.Type.BLOCK
+					&& hit.getBlockPos().equals(pos)
+					&& hit.getDirection() == face) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
