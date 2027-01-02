@@ -25,7 +25,7 @@ public final class PathSearch {
 		 * and pillaring stay off unless a caller asks for them explicitly.
 		 */
 		public static Options defaults() {
-			return new Options(3, false, false, 8_000);
+			return new Options(3, false, false, 12_000);
 		}
 
 		public Options withPillar(boolean enabled) {
@@ -106,6 +106,13 @@ public final class PathSearch {
 	 * block (0.9375) on top of a full block needs nearly two blocks of rise.
 	 */
 	public static final double JUMPABLE_STEP_OFFSET = 0.16;
+	/**
+	 * Deepest drop scanned when looking for water. Water breaks any fall, so a
+	 * cliff beside a lake or river is a valid way down even when the solid
+	 * ground limit would reject the same height; solid landings stay capped at
+	 * {@link Options#maxFall()}.
+	 */
+	private static final int DEEP_WATER_FALL = 48;
 
 	private static final int PASSABLE = 1;
 	private static final int SUPPORT = 2;
@@ -321,12 +328,13 @@ public final class PathSearch {
 	/** Diagonal walk off an edge into a lower cell or water. */
 	private void considerDiagonalDrop(Pos p, int tx, int tz) {
 		int y = p.y;
-		int lowest = Math.max(world.minY() + 1, y - options.maxFall);
+		int lowest = Math.max(world.minY() + 1, y - DEEP_WATER_FALL);
 		if (!columnClear(tx, y, p.z) || !columnClear(p.x, y, tz)) return;
 		for (int ty = y - 1; ty >= lowest; ty--) {
 			if (!passable(tx, ty, tz) || !passable(tx, ty + 1, tz)) return;
 			if (!safeAround(tx, ty, tz)) return;
 			if (water(tx, ty, tz)) {
+				// Water breaks any fall; the surface cell is the first water met.
 				if (!water(tx, ty + 1, tz)) {
 					int fall = y - ty;
 					double cost = DIAGONAL_COST + 0.32 * fall + waterPenalty(tx, ty, tz) + clearance(tx, ty, tz);
@@ -337,8 +345,10 @@ public final class PathSearch {
 			if (support(tx, ty - 1, tz)) {
 				if (dangerous(tx, ty - 1, tz)) return;
 				int fall = y - ty;
-				double cost = DIAGONAL_COST + 0.32 * fall + waterPenalty(tx, ty, tz) + clearance(tx, ty, tz);
-				addEdge(p, tx, ty, tz, MoveType.DESCEND, List.of(), fall, cost);
+				if (fall <= options.maxFall) {
+					double cost = DIAGONAL_COST + 0.32 * fall + waterPenalty(tx, ty, tz) + clearance(tx, ty, tz);
+					addEdge(p, tx, ty, tz, MoveType.DESCEND, List.of(), fall, cost);
+				}
 				return;
 			}
 			if (dangerous(tx, ty - 1, tz)) {
@@ -414,7 +424,7 @@ public final class PathSearch {
 	/** Walk off the edge and drop into the destination column or water. */
 	private void considerFall(Pos p, int tx, int tz, double base) {
 		int y = p.y;
-		int lowest = Math.max(world.minY() + 1, y - options.maxFall);
+		int lowest = Math.max(world.minY() + 1, y - DEEP_WATER_FALL);
 		for (int ty = y - 1; ty >= lowest; ty--) {
 			if (!passable(tx, ty, tz) || !passable(tx, ty + 1, tz)) {
 				return;
@@ -424,6 +434,7 @@ public final class PathSearch {
 			}
 			if (water(tx, ty, tz)) {
 				// The first water cell met from above is the surface cell.
+				// Water breaks the fall, so any drop within the scan is safe.
 				if (!water(tx, ty + 1, tz)) {
 					int fall = y - ty;
 					double cost = base + 0.32 * fall + waterPenalty(tx, ty, tz) + clearance(tx, ty, tz);
@@ -436,8 +447,10 @@ public final class PathSearch {
 					return;
 				}
 				int fall = y - ty;
-				double cost = base + 0.32 * fall + waterPenalty(tx, ty, tz) + clearance(tx, ty, tz);
-				addEdge(p, tx, ty, tz, MoveType.DESCEND, List.of(), fall, cost);
+				if (fall <= options.maxFall) {
+					double cost = base + 0.32 * fall + waterPenalty(tx, ty, tz) + clearance(tx, ty, tz);
+					addEdge(p, tx, ty, tz, MoveType.DESCEND, List.of(), fall, cost);
+				}
 				return;
 			}
 			if (dangerous(tx, ty - 1, tz)) {

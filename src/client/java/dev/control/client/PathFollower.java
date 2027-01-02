@@ -10,6 +10,7 @@ import dev.control.core.path.PathResult;
 import dev.control.core.path.PathSearch;
 import dev.control.core.path.PathSmoother;
 import dev.control.core.path.PathSpline;
+import dev.control.core.path.PathWorld;
 import dev.control.core.path.Steering;
 import java.util.ArrayList;
 import java.util.List;
@@ -55,6 +56,16 @@ public final class PathFollower {
 	private static final int STEER_OVERDUE_TICKS = 6;
 	/** Step-up jumps only launch once the player is lined up with the target cell. */
 	private static final double STEP_ALIGN_LATERAL = 0.17;
+	/** Lateral allowance when carrying a running jump straight into the next step. */
+	private static final double CARRY_ALIGN_LATERAL = 0.19;
+	private static final double CARRY_ALIGN_LATERAL_DIAGONAL = 0.24;
+	/** Vanilla sprinting adds this much forward speed to a jump. */
+	private static final double SPRINT_JUMP_BOOST = 0.20;
+	/** Look-ahead gain per block per tick of ground speed when hopping between steps. */
+	private static final double CARRY_SPEED_GAIN = 3.0;
+	private static final double CARRY_BASE = 0.08;
+	/** The two moves after a carried step must keep heading this closely along it. */
+	private static final double CARRY_DIRECTION_DOT = 0.92;
 	/** How many moves ahead the steering looks for a step or drop to lean toward. */
 	private static final int STEP_SCAN = 6;
 
@@ -86,7 +97,7 @@ public final class PathFollower {
 	/** Colliding ticks while pressing forward on a step-up before replanning. */
 	private static final int ASCEND_BLOCKED_LIMIT = 5;
 
-	private final ClientPathWorld world;
+	private final PathWorld world;
 	private final Goal goal;
 	private final PathSearch.Options options;
 
@@ -134,7 +145,8 @@ public final class PathFollower {
 	private int relaxTicks;
 	private boolean lastForwardHeld;
 	private int jumpMoveIndex = -1;
-	private double jumpTriggerOffset = 1.0;
+	private double jumpTriggerOffset = 0.0;
+	private double jumpCarryOffset = 0.0;
 	private int flatJumpTimer;
 	// Interaction point the gaze shifts to during the final blocks of approach.
 	private double[] focusPoint;
@@ -157,7 +169,7 @@ public final class PathFollower {
 	private int escapeTicks;
 	private int escapeSide;
 
-	public PathFollower(ClientPathWorld world, Goal goal, PathSearch.Options options) {
+	public PathFollower(PathWorld world, Goal goal, PathSearch.Options options) {
 		this.world = world;
 		this.goal = goal;
 		this.options = options;
@@ -377,6 +389,9 @@ public final class PathFollower {
 			}
 		}
 
+		// Read the position on the curve before advancing, so an early step
+		// trigger sees the same progress the movement decision uses this tick.
+		syncProgress(player);
 		boolean settled = onFooting(player);
 		for (int guard = 0; guard < 8; guard++) {
 			if (this.index >= this.path.size()) {
@@ -387,10 +402,16 @@ public final class PathFollower {
 			boolean autoAdvance = canAutoAdvance(move);
 
 			// Progress based advancement: passing the projected point of the
-			// destination while grounded is enough, so rounded corners and
-			// slightly cut lines do not need an exact cell hit.
-			if (settled && autoAdvance && this.index < this.moveS.length
-					&& this.progress >= this.moveS[this.index] - 0.35) {
+			// destination while grounded on its level is enough, so rounded
+			// corners and slightly cut lines do not need an exact cell hit.
+			// The level check matters on stair and drop chains: the smoothed
+			// curve cuts across them, so progress can run a move or two ahead
+			// of the feet, and without it a long fall would skip moves and
+			// lock onto a step several blocks above the player. A walk heading
+			// straight into a step switches early on its own level so the jump
+			// can still launch with running speed.
+			if (settled && autoAdvance && feet.getY() == move.toY() && this.index < this.moveS.length
+					&& this.progress >= this.moveS[this.index] - advanceLead(this.index, move)) {
 				Result advanced = advance(ctx);
 				if (advanced == Result.ARRIVED) {
 					return Result.ARRIVED;
@@ -718,9 +739,14 @@ public final class PathFollower {
 		double slope = this.spline.isEmpty() ? 0.0 : this.spline.slopeAhead(this.progress, PITCH_LOOKAHEAD);
 		double rawPitch = clamp(BASE_PITCH - slope * 0.85, MIN_PITCH, MAX_PITCH);
 
-		// Blend toward the interaction target during late approach.
+		// Blend toward the interaction target during late approach. Yaw only
+		// follows the focus while the route already points roughly at it: if
+		// the target sits well off the direction of travel, steering stays on
+		// the route so the player does not walk into the block being clicked.
+		// Pitch follows the focus throughout so the camera is already lowering
+		// onto the face when the interaction starts.
 		double focusBlend = 0.0;
-		double focusPitch = rawPitch;
+		boolean focusNear = false;
 		if (this.focusPoint != null) {
 			double fx = this.focusPoint[0] - px;
 			double fy = this.focusPoint[1] - player.getEyeY();
@@ -728,11 +754,15 @@ public final class PathFollower {
 			double flat = Math.hypot(fx, fz);
 			if (flat < 3.2) {
 				double t = clamp((3.2 - flat) / 1.5, 0.0, 1.0);
-				focusBlend = t * t * (3.0 - 2.0 * t);
+				double proximity = t * t * (3.0 - 2.0 * t);
 				float fyaw = LookMath.yaw(fx, fy, fz);
+				double off = Math.abs(LookMath.delta(desiredYaw, fyaw));
+				double yawGate = clamp((12.0 - off) / 6.0, 0.0, 1.0);
+				focusBlend = proximity * yawGate * yawGate * (3.0 - 2.0 * yawGate);
 				desiredYaw = (float) (desiredYaw + LookMath.delta(desiredYaw, fyaw) * focusBlend);
-				focusPitch = clamp(LookMath.pitch(fx, fy, fz), -80.0, 80.0);
-				rawPitch = rawPitch + (focusPitch - rawPitch) * focusBlend;
+				double focusPitch = clamp(LookMath.pitch(fx, fy, fz), -80.0, 80.0);
+				rawPitch = rawPitch + (focusPitch - rawPitch) * proximity;
+				focusNear = proximity > 0.05;
 			}
 		}
 		double remainingLength = this.spline.isEmpty() ? 0.0 : this.spline.length() - this.progress;
@@ -757,13 +787,13 @@ public final class PathFollower {
 		double absError = Math.abs(yawError);
 		ctx.trace.error(absError);
 		boolean retargetNow = player.onGround() && player.horizontalCollision && absError > 8.0;
-		this.pilotHeading(desiredYaw, rawPitch, focusBlend > 0.05, turnSoon, retargetNow, ctx);
+		this.pilotHeading(desiredYaw, rawPitch, focusNear, turnSoon, retargetNow, ctx);
 		float steerTarget = (float) this.steerYaw;
 
 		// An active glance is allowed to finish: its own offset can exceed the
 		// normal steering error bound, so the threshold opens while glancing.
 		double glanceErrorLimit = this.gaze.glancing() ? 32.0 : 20.0;
-		boolean allowGlance = focusBlend < 0.05 && !complexAhead && turnSoon < 22.0
+		boolean allowGlance = !focusNear && !complexAhead && turnSoon < 22.0
 				&& absError < glanceErrorLimit && speedPerSecond > 2.2 && remainingLength > 6.0
 				&& this.recoveryTicks == 0;
 		boolean wasGlancing = this.gaze.glancing();
@@ -777,7 +807,7 @@ public final class PathFollower {
 			ctx.trace.event(allowGlance ? "glance-end" : "glance-cut");
 		}
 		ctx.trace.gaze(this.gaze.driftYaw(), this.gaze.fixationYaw(), this.gaze.glanceOffsetYaw(),
-				nowGlancing, allowGlance, focusBlend > 0.05);
+				nowGlancing, allowGlance, focusNear);
 		this.lastYaw = (float) gazeOut[0];
 		this.lastPitch = (float) gazeOut[1];
 		this.hasAim = true;
@@ -822,66 +852,11 @@ public final class PathFollower {
 		}
 
 		boolean wet = inWater(player);
-		boolean jump = false;
-		String jumpWhy = "";
-		if (swimming(player)) {
-			jump = true;
-			jumpWhy = "swim";
-		} else if (move.type() == MoveType.ASCEND) {
-			if (wet) {
-				jump = true;
-				jumpWhy = "water-step";
-			} else if (player.onGround()) {
-				if (this.jumpMoveIndex != this.index) {
-					this.jumpMoveIndex = this.index;
-					this.jumpTriggerOffset = ctx.timing.range(-0.12, 0.14);
-				}
-				double tx = move.toX() + 0.5 - px;
-				double tz = move.toZ() + 0.5 - pz;
-				double horizontal = Math.hypot(tx, tz);
-				double inv = horizontal > 1.0e-6 ? 1.0 / horizontal : 0.0;
-				double towardSpeed = (vx * tx + vz * tz) * inv;
-				double trigger = 0.80 + 0.14 * speed + this.jumpTriggerOffset;
-				// Launch only when lined up with the destination cell's centre
-				// corridor; otherwise slide along the step face first so a
-				// taller neighbouring wall cannot catch the jump mid-air.
-				boolean linedUp = lateralToStep(px, pz, move) <= STEP_ALIGN_LATERAL;
-				if (linedUp) {
-					jump = horizontal <= trigger
-							&& (towardSpeed > 0.03 || player.horizontalCollision || horizontal <= trigger - 0.35);
-					// A diagonal step is approached at its shared corner: the
-					// player is already touching both faces while still about
-					// 1.13 blocks from the destination centre, so a collision
-					// hop has to cover that diagonal gap (a cardinal step is
-					// pinned about 0.8 blocks out).
-					double pinnedReach = move.isDiagonal() ? 1.17 : 0.86;
-					if (player.horizontalCollision && horizontal <= pinnedReach) {
-						jump = true;
-					}
-				} else {
-					jump = horizontal <= trigger - 0.35 && towardSpeed > 0.03;
-				}
-				if (jump) {
-					jumpWhy = "step";
-				}
-			}
-		} else if (player.onGround() && player.horizontalCollision && forward) {
-			// Recover from clipping a rounded corner: hop if the route ahead is higher.
-			double aheadY = this.spline.isEmpty() ? py : this.spline.at(Math.min(this.spline.length(), this.progress + 1.2))[1];
-			// A same-level walk onto a raised ground-cover cell (for example a
-			// dirt path on top of a full block) is ~0.94 high: too tall for the
-			// 0.6 auto-step, but well within jump height.
-			boolean raisedCover = move.type() == MoveType.WALK && !move.needsBreaks()
-					&& this.world.floorOffset(move.toX(), move.toY(), move.toZ()) > 0.3;
-			if (aheadY > py + 0.45 || raisedCover) {
-				jump = true;
-				jumpWhy = raisedCover ? "cover" : "collide";
-			}
-		}
 
 		// Sprint latches per straight, clear stretch instead of toggling per tick.
 		// A long sprint is occasionally eased back to a walk for a short rest,
-		// so speed is not one constant .28 for the whole trip.
+		// so speed is not one constant .28 for the whole trip. This runs before
+		// the jump decision because a sprint jump carries extra forward speed.
 		if (this.sprintRestTicks > 0) {
 			this.sprintRestTicks--;
 		}
@@ -903,6 +878,77 @@ public final class PathFollower {
 		}
 		this.sprintEligibleBefore = eligible && this.sprintRestTicks == 0;
 		boolean sprint = this.sprintLatched && forward && !wet;
+
+		boolean jump = false;
+		String jumpWhy = "";
+		if (swimming(player)) {
+			jump = true;
+			jumpWhy = "swim";
+		} else if (move.type() == MoveType.ASCEND) {
+			if (wet) {
+				jump = true;
+				jumpWhy = "water-step";
+			} else if (player.onGround()) {
+				if (this.jumpMoveIndex != this.index) {
+					this.jumpMoveIndex = this.index;
+					this.jumpTriggerOffset = ctx.timing.range(-0.05, 0.06);
+					this.jumpCarryOffset = ctx.timing.range(-0.02, 0.04);
+				}
+				double tx = move.toX() + 0.5 - px;
+				double tz = move.toZ() + 0.5 - pz;
+				double horizontal = Math.hypot(tx, tz);
+				double inv = horizontal > 1.0e-6 ? 1.0 / horizontal : 0.0;
+				double towardSpeed = (vx * tx + vz * tz) * inv;
+				boolean diagonal = move.isDiagonal();
+				// A cardinal step stops the player's body about 0.8 blocks
+				// from the destination centre, a diagonal step is met at its
+				// shared corner about 1.13 blocks out.
+				double pinned = diagonal ? 1.131 : 0.80;
+				double lateral = lateralToStep(px, pz, move);
+				// Running straight through a chain of steps: launch before the
+				// face stops the sprint. The landing carries roughly
+				// 3 * (speed + sprint boost) blocks, so trigger that far out
+				// plus a small pinned margin.
+				double boost = sprint ? SPRINT_JUMP_BOOST : 0.0;
+				double carryTrigger = pinned + CARRY_SPEED_GAIN * (speed + boost) + CARRY_BASE
+						+ this.jumpCarryOffset;
+				double carryLimit = diagonal ? CARRY_ALIGN_LATERAL_DIAGONAL : CARRY_ALIGN_LATERAL;
+				if (lateral <= carryLimit && horizontal <= carryTrigger && canCarryStep(player, move, speed)) {
+					jump = true;
+					jumpWhy = "step-carry";
+				} else {
+					double trigger = pinned + 0.10 * speed + this.jumpTriggerOffset;
+					// Launch only when lined up with the destination cell's centre
+					// corridor; otherwise slide along the step face first so a
+					// taller neighbouring wall cannot catch the jump mid-air.
+					if (lateral <= STEP_ALIGN_LATERAL) {
+						jump = horizontal <= trigger
+								&& (towardSpeed > 0.03 || player.horizontalCollision || horizontal <= trigger - 0.35);
+						double pinnedReach = diagonal ? 1.17 : 0.86;
+						if (player.horizontalCollision && horizontal <= pinnedReach) {
+							jump = true;
+						}
+					} else {
+						jump = horizontal <= trigger - 0.35 && towardSpeed > 0.03;
+					}
+					if (jump) {
+						jumpWhy = "step";
+					}
+				}
+			}
+		} else if (player.onGround() && player.horizontalCollision && forward) {
+			// Recover from clipping a rounded corner: hop if the route ahead is higher.
+			double aheadY = this.spline.isEmpty() ? py : this.spline.at(Math.min(this.spline.length(), this.progress + 1.2))[1];
+			// A same-level walk onto a raised ground-cover cell (for example a
+			// dirt path on top of a full block) is ~0.94 high: too tall for the
+			// 0.6 auto-step, but well within jump height.
+			boolean raisedCover = move.type() == MoveType.WALK && !move.needsBreaks()
+					&& this.world.floorOffset(move.toX(), move.toY(), move.toZ()) > 0.3;
+			if (aheadY > py + 0.45 || raisedCover) {
+				jump = true;
+				jumpWhy = raisedCover ? "cover" : "collide";
+			}
+		}
 
 		// Occasional flat-ground hop on a clear straight: players commonly
 		// bounce along while sprinting in the open, which shows up as brief
@@ -1014,6 +1060,60 @@ public final class PathFollower {
 		return player.onGround() || inWater(player);
 	}
 
+	/**
+	 * True when a running jump onto this step can carry straight on through
+	 * the next two moves without meeting a wall mid-air: the route keeps
+	 * heading the same way as the step, the destination cells are open, and
+	 * the body has headroom to rise.
+	 */
+	private boolean canCarryStep(LocalPlayer player, PathMove move, double speed) {
+		if (speed < 0.06 || this.index + 2 >= this.path.size()) {
+			return false;
+		}
+		PathMove next = this.path.get(this.index + 1);
+		PathMove after = this.path.get(this.index + 2);
+		if (!plainTravel(next) || !plainTravel(after)) {
+			return false;
+		}
+		double ax = move.toX() - move.fromX();
+		double az = move.toZ() - move.fromZ();
+		double len = Math.hypot(ax, az);
+		if (len < 1.0e-6) {
+			return false;
+		}
+		double ux = ax / len;
+		double uz = az / len;
+		if (!alignedTravel(next, ux, uz) || !alignedTravel(after, ux, uz)) {
+			return false;
+		}
+		BlockPos feet = player.blockPosition();
+		if (!this.world.isPassable(feet.getX(), feet.getY() + 2, feet.getZ())) {
+			return false;
+		}
+		if (!clearCol(move.toX(), move.toY(), move.toZ()) || !clearCol(next.toX(), next.toY(), next.toZ())) {
+			return false;
+		}
+		return this.world.isPassable(move.toX(), move.toY() + 2, move.toZ())
+				&& this.world.isPassable(next.toX(), next.toY() + 2, next.toZ());
+	}
+
+	private static boolean plainTravel(PathMove move) {
+		if (move.needsBreaks()) {
+			return false;
+		}
+		return move.type() == MoveType.WALK || move.type() == MoveType.ASCEND;
+	}
+
+	private static boolean alignedTravel(PathMove move, double ux, double uz) {
+		double dx = move.toX() - move.fromX();
+		double dz = move.toZ() - move.fromZ();
+		double len = Math.hypot(dx, dz);
+		if (len < 1.0e-6) {
+			return false;
+		}
+		return (dx * ux + dz * uz) / len >= CARRY_DIRECTION_DOT;
+	}
+
 	/** True when a standing hop clears the head and the route stays level just ahead. */
 	private boolean flatJumpClear(LocalPlayer player, PathMove move) {
 		BlockPos feet = player.blockPosition();
@@ -1042,7 +1142,10 @@ public final class PathFollower {
 		int scanEnd = Math.min(this.path.size(), this.index + 3);
 		for (int i = this.index; i < scanEnd; i++) {
 			PathMove aheadMove = this.path.get(i);
-			if (aheadMove.type() != MoveType.WALK || aheadMove.needsBreaks()) {
+			// Steps and drops keep the straight sprint going; mining, pillaring
+			// and anything that needs a break stop it.
+			if (aheadMove.needsBreaks() || (aheadMove.type() != MoveType.WALK
+					&& aheadMove.type() != MoveType.ASCEND && aheadMove.type() != MoveType.DESCEND)) {
 				return false;
 			}
 		}
@@ -1191,6 +1294,39 @@ public final class PathFollower {
 
 	private static boolean isStep(PathMove move) {
 		return move.type() == MoveType.ASCEND || move.type() == MoveType.DESCEND;
+	}
+
+	/**
+	 * How far before its projected destination a move may become current.
+	 * Steps switch early so the jump starts with running speed, and a walk
+	 * heading straight into a step switches early for the same reason: the
+	 * step becomes current about two blocks out and the running jump launches
+	 * on its first tick. Turns into a step keep the normal lead so the heading
+	 * still goes through the corner cell. The last move keeps the tight lead
+	 * so arrival still lands on the destination cell.
+	 */
+	private double advanceLead(int index, PathMove move) {
+		if (index + 1 >= this.path.size()) {
+			return 0.35;
+		}
+		if (isStep(move)) {
+			return 0.55;
+		}
+		PathMove next = this.path.get(index + 1);
+		if (next.type() == MoveType.ASCEND && !next.needsBreaks() && straightInto(move, next)) {
+			return 1.15;
+		}
+		return 0.35;
+	}
+
+	private static boolean straightInto(PathMove walk, PathMove step) {
+		double sx = step.toX() - step.fromX();
+		double sz = step.toZ() - step.fromZ();
+		double len = Math.hypot(sx, sz);
+		if (len < 1.0e-6) {
+			return false;
+		}
+		return alignedTravel(walk, sx / len, sz / len);
 	}
 
 	private Result requestReplan(TaskContext ctx, String why) {

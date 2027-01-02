@@ -19,32 +19,32 @@ public final class HumanTiming {
 
 	/** Simple visual reaction before starting a new movement, in ticks. */
 	public int reactionTicks() {
-		return clamp((int) Math.round(3.1 + gaussian() * 0.9), 2, 7);
+		return clamp((int) Math.round(2.6 + gaussian() * 0.8), 2, 6);
 	}
 
-		/** How long the cursor rests on target before a click is pressed, in ticks. */
+	/** How long the cursor rests on target before a click is pressed, in ticks. */
 	public int dwellTicks() {
-		return clamp((int) Math.round(3.4 + gaussian() * 1.0), 2, 7);
+		return clamp((int) Math.round(2.8 + gaussian() * 0.8), 2, 6);
 	}
 
 	/** Ticks between a tool swap and the action packet that uses the tool. */
 	public int toolSwapTicks() {
-		return 2 + random.nextInt(3);
+		return 1 + random.nextInt(3);
 	}
 
 	/** Ticks between finishing a block and pressing attack on the next one. */
 	public int breakPauseTicks() {
-		return clamp((int) Math.round(4.2 + gaussian() * 1.6), 2, 10);
+		return clamp((int) Math.round(3.0 + gaussian() * 1.0), 2, 7);
 	}
 
 	/** Ticks between a placement and the next use packet. */
 	public int placePauseTicks() {
-		return clamp((int) Math.round(4.8 + gaussian() * 1.8), 2, 11);
+		return clamp((int) Math.round(3.6 + gaussian() * 1.2), 2, 8);
 	}
 
 	/** Extra pause before retrying a placement that did not register. */
 	public int retryPauseTicks() {
-		return clamp((int) Math.round(4.0 + gaussian() * 1.5), 2, 9);
+		return clamp((int) Math.round(3.0 + gaussian() * 1.0), 2, 8);
 	}
 
 	/** Short wait before trying another support face after a miss. */
@@ -104,10 +104,10 @@ public final class HumanTiming {
 	 */
 	public int flatJumpIntervalTicks() {
 		double roll = random.nextDouble();
-		if (roll < 0.45) {
+		if (roll < 0.34) {
 			return range(1, 3);
 		}
-		if (roll < 0.8) {
+		if (roll < 0.70) {
 			return range(8, 18);
 		}
 		return range(26, 72);
@@ -125,24 +125,24 @@ public final class HumanTiming {
 	 */
 	public int steerHoldTicks(double turnAheadDegrees) {
 		if (turnAheadDegrees > 24.0) {
-			return range(4, 10);
+			return range(4, 9);
 		}
 		if (turnAheadDegrees > 10.0) {
-			return range(5, 13);
+			return range(4, 11);
 		}
 		double roll = random.nextDouble();
 		if (roll < 0.3) {
-			return range(14, 26);
+			return range(11, 20);
 		}
 		if (roll < 0.7) {
-			return range(8, 16);
+			return range(7, 14);
 		}
-		return range(5, 10);
+		return range(5, 9);
 	}
 
 	/** Ticks between tiny forward-key relaxations on a long straight walk. */
 	public int walkRelaxIntervalTicks() {
-		return range(40, 150);
+		return range(90, 240);
 	}
 
 	/** How long one forward-key relaxation lasts, in ticks. */
@@ -169,7 +169,7 @@ public final class HumanTiming {
 
 	/** Ticks spent walking between sprint stretches. */
 	public int sprintRestTicks() {
-		return range(10, 30);
+		return range(6, 16);
 	}
 
 	/** Per-session amplitude scale for camera hand drift. */

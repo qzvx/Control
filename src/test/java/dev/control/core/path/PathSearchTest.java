@@ -211,6 +211,38 @@ class PathSearchTest {
 	}
 
 	@Test
+	void fallsFromAnyHeightIntoWater() {
+		GridWorld world = new GridWorld();
+		// A cliff top at y=40 above a pool whose surface is at y=0 and bed at y=-3.
+		world.box(0, 40, 0, 2, 40, 2, STONE);
+		world.box(3, -3, 0, 8, -3, 2, STONE);
+		world.box(3, -2, 0, 8, 0, 2, WATER);
+		PathResult result = solve(world, 1, 41, 1, Goal.exact(5, 0, 1), PathSearch.Options.defaults());
+		assertTrue(result.found(), result.reason());
+		PathMove fall = result.moves().stream().filter(m -> m.type() == MoveType.DESCEND)
+				.findFirst().orElseThrow();
+		assertEquals(41, fall.fall());
+		assertEquals(0, fall.toY());
+	}
+
+	@Test
+	void diagonalFallIntoWaterIgnoresSolidFallLimit() {
+		GridWorld world = new GridWorld();
+		world.box(0, 40, 0, 2, 40, 2, STONE);
+		// The pool only touches the cliff diagonally; walls close the cardinal sides.
+		world.box(3, -3, 3, 8, -3, 8, STONE);
+		world.box(3, -2, 3, 8, 0, 8, WATER);
+		world.box(3, 1, 0, 3, 40, 2, STONE);
+		world.box(0, 1, 3, 2, 40, 3, STONE);
+		PathResult result = solve(world, 2, 41, 2, Goal.exact(5, 0, 5), PathSearch.Options.defaults());
+		assertTrue(result.found(), result.reason());
+		PathMove fall = result.moves().stream().filter(m -> m.type() == MoveType.DESCEND)
+				.findFirst().orElseThrow();
+		assertTrue(fall.isDiagonal());
+		assertEquals(0, fall.toY());
+	}
+
+	@Test
 	void minesThroughWallOnlyWhenAllowed() {
 		GridWorld world = flatWorld();
 		// Workroom: interior x in [-2, 2], z in [-2, 2], y in [0, 3].

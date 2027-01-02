@@ -25,7 +25,7 @@ public final class GotoTask implements BotTask {
 	private static final double MIN_STAGE = 2.0;
 	private static final double MAX_STAGE = 128.0;
 	/** Keeps a leg search to a few ticks instead of stalling a walk. */
-	private static final int STAGE_MAX_NODES = 3_000;
+	private static final int STAGE_MAX_NODES = 4_000;
 	/** Node expansions per tick for a background leg planned while walking. */
 	private static final int EXTENSION_EXPANSIONS_PER_TICK = 600;
 	/** Remaining moves on the current leg that trigger planning the next leg. */
